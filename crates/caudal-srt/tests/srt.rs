@@ -340,11 +340,12 @@ async fn h264_aac_publish_end_to_end() {
         eprintln!("SKIP (partial): ffprobe not installed, HLS playback not verified");
     }
 
-    // Hang up (srt-live-transmit never exits on its own; see `Pipeline`);
-    // the stream must disappear within 5 s of the disconnect.
+    // Hang up (srt-live-transmit never exits on its own; see `Pipeline`).
+    // Killed without an SRT shutdown, the publisher is noticed by the 5 s
+    // peer-idle timer (`PEER_IDLE`), so allow 7 s.
     drop(pipeline);
-    let gone = wait_for(Duration::from_secs(5), || server.registry.get("test").is_none().then_some(())).await;
-    assert!(gone.is_some(), "stream 'test' was not removed within 5s of the publisher disconnecting");
+    let gone = wait_for(Duration::from_secs(7), || server.registry.get("test").is_none().then_some(())).await;
+    assert!(gone.is_some(), "stream 'test' was not removed within 7s of the publisher disconnecting");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -28,9 +28,12 @@
 //!   [`OutputOptions::decode_with_ffmpeg`] sends everything through ffmpeg. Audio is decoded only
 //!   while the sender has connections. Timestamps count samples from the
 //!   first packet's pts, re-anchoring when the source jumps.
-//! - **Threads:** decoding and encoding run on one std thread per output,
-//!   which owns the [`Sender`], so the sender is created and dropped (its
-//!   drop joins its threads, up to two seconds) off the tokio runtime.
+//! - **Threads:** decoding runs on one std thread per output, which owns
+//!   the [`Sender`], so the sender is created and dropped (its drop joins
+//!   its threads, up to two seconds) off the tokio runtime. Decoded
+//!   pictures are VMX-encoded and sent on a second thread (the ffmpeg
+//!   decoder's reader, or one of its own for `rusty_h264`), the encode
+//!   itself split over [`OutputConfig::encoder_threads`].
 //!   An output restarted by a reload waits, on its new thread, for the old
 //!   thread of the same name to end, so the old sender has withdrawn the
 //!   name (announced once at most) and freed its port first.
@@ -79,7 +82,8 @@ pub struct OutputConfig {
     /// `quality` (or at the cap when `quality` is `Default`), never above
     /// the cap. (The OMT library cannot clamp suggestions yet.)
     pub max_quality: Option<Quality>,
-    /// VMX encoder threads (0 is taken as 1).
+    /// VMX encoder threads; 0 picks from the machine's hardware threads
+    /// (`auto_encoder_threads`).
     pub encoder_threads: usize,
     /// Announce the source (DNS-SD, or through `discovery`). Receivers can
     /// always connect by `omt://host:port`.
@@ -616,7 +620,10 @@ impl Worker {
             }),
             announce: c.announce,
             discovery: c.discovery.clone(),
-            encoder_threads: c.encoder_threads.max(1),
+            encoder_threads: match c.encoder_threads {
+                0 => auto_encoder_threads(std::thread::available_parallelism().map_or(1, |n| n.get())),
+                n => n,
+            },
             ..base
         }
     }
@@ -737,6 +744,24 @@ impl Worker {
     }
 }
 
+/// The most VMX encoder threads `encoder_threads = 0` picks.
+const MAX_AUTO_ENCODER_THREADS: usize = 8;
+
+/// The VMX encoder threads `encoder_threads = 0` resolves to on a machine
+/// with `cores` hardware threads: half of them, 1 to 8.
+///
+/// libomtnet picks from the frame size (2 at 1080p, doubled above 60 fps),
+/// but its libvmx is SIMD C++; vmx-codec at 1080p took ~8 ms a picture on
+/// one thread, ~5 on two, ~4 on four and ~3.3 on eight (Ryzen 9 3900XT), on
+/// top of decoding the H.264. The sender fixes its count when it starts,
+/// before the stream's frame size is known, so the count is sized for the
+/// largest pictures (2160p60 wants about 8) rather than the current ones;
+/// on smaller ones the spare threads cost only their start (vmx-codec starts
+/// them per picture).
+fn auto_encoder_threads(cores: usize) -> usize {
+    (cores / 2).clamp(1, MAX_AUTO_ENCODER_THREADS)
+}
+
 /// `fps` as the rational OMT headers carry: NTSC rates as `n/1001`,
 /// others in thousandths, reduced.
 pub(crate) fn frame_rate(fps: f64) -> (i32, i32) {
@@ -774,6 +799,33 @@ mod tests {
         assert_eq!(frame_rate(12.5), (25, 2));
         assert_eq!(frame_rate(f64::NAN), (30, 1));
         assert_eq!(frame_rate(0.0), (30, 1));
+    }
+
+    #[test]
+    fn automatic_encoder_threads() {
+        assert_eq!(auto_encoder_threads(0), 1);
+        assert_eq!(auto_encoder_threads(1), 1);
+        assert_eq!(auto_encoder_threads(2), 1);
+        assert_eq!(auto_encoder_threads(4), 2);
+        assert_eq!(auto_encoder_threads(8), 4);
+        // The live 1080p60 run's machine (12 cores, 24 threads).
+        assert_eq!(auto_encoder_threads(24), 8);
+        assert_eq!(auto_encoder_threads(128), MAX_AUTO_ENCODER_THREADS);
+    }
+
+    #[test]
+    fn encoder_threads_reach_the_sender() {
+        let worker = |encoder_threads| Worker {
+            id: 0,
+            config: OutputConfig { encoder_threads, ..OutputConfig::new("s", "n") },
+            options: OutputOptions::default(),
+            stats: Arc::default(),
+            book: Arc::default(),
+            rt: tokio::runtime::Builder::new_current_thread().build().unwrap().handle().clone(),
+        };
+        assert_eq!(worker(3).sender_config().encoder_threads, 3);
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert_eq!(worker(0).sender_config().encoder_threads, auto_encoder_threads(cores));
     }
 
     #[test]

@@ -1171,8 +1171,8 @@ pub struct OmtOutputEntry {
     pub name: String,
     #[serde(default)]
     pub quality: OmtQuality,
-    /// VMX encoder threads. 0 (the default): pick from the frame size, as
-    /// libomtnet does.
+    /// VMX encoder threads. 0 (the default): half the machine's hardware
+    /// threads, 1 to 8.
     #[serde(default)]
     pub encoder_threads: usize,
     /// Listen only on this local address. Absent: every interface.

@@ -3,8 +3,10 @@
 //! 8-bit 4:2:0 H.264 (Baseline, Main, High; CAVLC or CABAC; B-frames)
 //! decodes in process with `rusty_h264` (the decoder Caudal's `RustyH264`
 //! transcode engine uses), which returns pictures in decode order; they
-//! are held by pts and released in display order. Other H.264 (High 10,
-//! 4:2:2, 4:4:4) goes through ffmpeg: Annex B on stdin, raw I420 at the
+//! are held by pts and released in display order to a thread of their own
+//! that VMX-encodes and sends them, so the next picture decodes while this
+//! one encodes (at 1080p60 the two do not fit one core). Other H.264 (High
+//! 10, 4:2:2, 4:4:4) goes through ffmpeg: Annex B on stdin, raw I420 at the
 //! track's size on stdout, read by a thread of its own. ffmpeg emits
 //! pictures in display order, so each one takes the smallest pts not yet
 //! emitted.
@@ -13,7 +15,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::File;
 use std::io::{Read, Write};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use caudal_core::{Codec, Frame, TrackInfo};
@@ -38,6 +42,9 @@ const MAX_PENDING: usize = 64;
 /// An access unit delimiter, written after each access unit so ffmpeg's
 /// parser knows the unit is complete without waiting for the next one.
 const AUD: [u8; 6] = [0, 0, 0, 1, 9, 0xF0];
+/// Decoded pictures waiting for the encoder thread: enough to keep it busy
+/// while the next one decodes; more would only add latency.
+const ENCODE_QUEUE: usize = 2;
 
 /// Frame rate and aspect ratio, shared with ffmpeg's reader thread.
 #[derive(Clone, Copy)]
@@ -115,6 +122,57 @@ fn even_planes(pic: YuvFrame) -> Option<EvenPlanes> {
     let u = crop(&pic.u, cstride, ew / 2, eh / 2)?;
     let v = crop(&pic.v, cstride, ew / 2, eh / 2)?;
     Some(((ew, eh), [y, u, v]))
+}
+
+/// A decoded picture for [`EncodeThread`]: its planes, pts in µs and shape.
+type Picture = (EvenPlanes, i64, Shape);
+
+/// Sends `pic`, counting the time in `encode_nanos`.
+fn send_picture(sender: &Sender, stats: &OutputStats, name: &str, ((size, planes), pts_us, shape): Picture) {
+    let t0 = Instant::now();
+    send_i420(sender, stats, name, size, planes, pts_us, shape);
+    OutputStats::add(&stats.encode_nanos, t0.elapsed().as_nanos() as u64);
+}
+
+/// VMX-encodes and sends the pictures `rusty_h264` decodes, in the order
+/// given. Sending waits while the queue is full, so a slow encoder backs up
+/// the output's queue and the reader skips to the next keyframe, as when
+/// both ran on the output's thread.
+struct EncodeThread {
+    tx: Option<SyncSender<Picture>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl EncodeThread {
+    fn start(ctx: &Ctx) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Picture>(ENCODE_QUEUE);
+        let (sender, stats, name) = (ctx.sender.clone(), ctx.stats.clone(), ctx.name.clone());
+        let thread = std::thread::Builder::new().name(format!("omt-out-enc:{}", ctx.name)).spawn(move || {
+            for pic in rx {
+                send_picture(&sender, &stats, &name, pic);
+            }
+        })?;
+        Ok(EncodeThread { tx: Some(tx), thread: Some(thread) })
+    }
+
+    /// Queues `pic`; gives it back if the thread is gone.
+    fn send(&self, pic: Picture) -> Result<(), Picture> {
+        match &self.tx {
+            Some(tx) => tx.send(pic).map_err(|e| e.0),
+            None => Err(pic),
+        }
+    }
+}
+
+impl Drop for EncodeThread {
+    fn drop(&mut self) {
+        // Ends the thread once it has sent what is queued; it holds the
+        // sender, which must go before the output's thread drops its own.
+        drop(self.tx.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// The parameter sets and NAL length size of an avcC.
@@ -294,6 +352,9 @@ enum Engine {
         /// Decoded pictures by pts, released in display order.
         reorder: BTreeMap<i64, YuvFrame>,
         bframes: bool,
+        /// `None` if its thread could not start: pictures are then
+        /// encoded on the output's thread.
+        encoder: Option<EncodeThread>,
     },
     /// Started at the first keyframe with receivers; `None` while idle.
     Ffmpeg(Option<FfmpegDecoder>),
@@ -328,7 +389,13 @@ impl VideoOut {
                 Engine::Unsupported
             }
             (Some(c), _) if RUSTY_PROFILES.contains(&c.profile) && c.yuv420_8bit && !ctx.options.decode_with_ffmpeg => {
-                Engine::Rusty { dec: Box::new(Decoder::new()), reorder: BTreeMap::new(), bframes: false }
+                let encoder = EncodeThread::start(ctx)
+                    .inspect_err(|e| {
+                        tracing::warn!(output = %ctx.name, error = %e,
+                            "cannot start the VMX encoder thread; encoding on the output's thread");
+                    })
+                    .ok();
+                Engine::Rusty { dec: Box::new(Decoder::new()), reorder: BTreeMap::new(), bframes: false, encoder }
             }
             (Some(c), _) if ctx.options.ffmpeg.is_some() => {
                 tracing::info!(output = %ctx.name, profile = c.profile, "decoding H.264 with ffmpeg");
@@ -393,9 +460,11 @@ impl VideoOut {
         to_annexb(cfg, f, &mut self.au);
         let t0 = Instant::now();
         match &mut self.engine {
-            Engine::Rusty { dec, reorder, bframes } => {
+            Engine::Rusty { dec, reorder, bframes, encoder } => {
                 *bframes |= f.pts != f.dts;
-                match dec.decode(&self.au) {
+                let decoded = dec.decode(&self.au);
+                OutputStats::add(&stats.encode_nanos, t0.elapsed().as_nanos() as u64);
+                match decoded {
                     Ok(Some(pic)) => {
                         reorder.insert(f.pts, pic);
                     }
@@ -411,11 +480,16 @@ impl VideoOut {
                 let shape = *self.shape.lock().expect("poisoned");
                 while reorder.len() > depth {
                     let Some((pts, pic)) = reorder.pop_first() else { break };
-                    if let Some((size, planes)) = even_planes(pic) {
-                        send_i420(&ctx.sender, stats, &ctx.name, size, planes, self.track.to_micros(pts), shape);
+                    let Some(planes) = even_planes(pic) else { continue };
+                    let pic = (planes, self.track.to_micros(pts), shape);
+                    let queued = match encoder {
+                        Some(e) => e.send(pic),
+                        None => Err(pic),
+                    };
+                    if let Err(pic) = queued {
+                        send_picture(&ctx.sender, stats, &ctx.name, pic);
                     }
                 }
-                OutputStats::add(&stats.encode_nanos, t0.elapsed().as_nanos() as u64);
             }
             Engine::Ffmpeg(slot) => {
                 if slot.is_none() {

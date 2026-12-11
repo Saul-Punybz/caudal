@@ -518,7 +518,7 @@ max_mb = 256  # Maximum buffer size in megabytes, whatever the window says
 # stream = "program"
 # name = "Caudal Program"            # announced as "MACHINE (Caudal Program)"
 # quality = "default"                # default follows the receivers' suggestions
-# encoder_threads = 0                # VMX encoder threads; 0 = from the frame size
+# encoder_threads = 0                # VMX encoder threads; 0 = half the hardware threads, 1-8
 # bind = "10.10.0.5"                 # (*) listen on this address only; absent = all
 # allow = ["10.10.0.0/24"]           # (*) receivers only from these CIDRs; empty = any
 # max_connections = 8                # (*) receiver connections at once; absent = no cap

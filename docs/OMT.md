@@ -44,7 +44,7 @@ allowed_sources = ["10.0.0.0/24"]
 stream = "program"                   # any H.264 stream, or a rendition "program+720p"
 name = "Caudal Program"              # announced as "MACHINE (Caudal Program)"
 quality = "default"                  # default follows what receivers ask for
-encoder_threads = 0                  # VMX encoder threads; 0 = from the frame size
+encoder_threads = 0                  # VMX encoder threads; 0 = half the hardware threads, 1-8
 ```
 
 ### `[omt]`
@@ -91,7 +91,7 @@ stream has viewers, preview while it is published.
 | `stream` | required | Any stream, renditions included. H.264 8-bit 4:2:0 and AAC-LC/Opus decode in-process; other H.264 and AAC go through ffmpeg (`[omt] ffmpeg`, else `[transcode] ffmpeg`). The same stream may go out under several names. |
 | `name` | required | 1-128 characters, no parentheses or control characters, unique among outputs. |
 | `quality` | `default` | VMX encoder quality; `default` follows receivers' suggestions. |
-| `encoder_threads` | 0 | 0..=64; 0 picks from the frame size, as libomtnet does. |
+| `encoder_threads` | 0 | 0..=64; 0 picks half the machine's hardware threads, 1 to 8 (the sender fixes the count before the frame size is known). |
 | `bind` | all interfaces | Listen on this address only. |
 | `allow` | any | CIDRs receivers may connect from. **Not enforced yet.** |
 | `max_connections` | 128 (the OMT library's cap) | 1..=1000 receiver connections at once; more are closed as they arrive. |
@@ -224,7 +224,6 @@ Not verified:
   Windows PC.
 - 1080p60 on Linux (the `bench.yml` OMT scenarios below measure it on
   GitHub's Linux runners; no result yet), and Linux in general beyond CI.
-- Reloading a changed `[[omt.output]]` (it stalls; see the Windows run).
 - 10-bit and alpha (not supported), and everything in the Security table
   above (not enforced).
 
@@ -261,8 +260,6 @@ url = "udp://127.0.0.1:5000"
 [[omt.output]]
 stream = "bars"
 name = "Caudal Bars"
-# The automatic thread count drops ~4-10 % of frames at 1080p60 (see results).
-encoder_threads = 8
 ```
 
 ```powershell
@@ -323,7 +320,7 @@ Setup: Windows 11 Pro for Workstations 10.0.26300, AMD Ryzen 9 3900XT (12
 cores / 24 threads), NVIDIA GeForce RTX 3080; vMix 30.0.0.42 x64 (trial);
 OBS Studio 33.0.3 with OMTPlugin 1.0.0.19; ffmpeg 9.1 (Gyan full build);
 `caudal.exe` from the Windows CI artifact of `main` at 28fd640, then the same
-tree built locally with the fix below. Source: the ffmpeg line above,
+tree built locally with the fixes below. Source: the ffmpeg line above,
 1080p60. Every soak below is 10 minutes, counters read every 30 s.
 
 | Run | Result |
@@ -337,6 +334,9 @@ tree built locally with the fix below. Source: the ffmpeg line above,
 | 2. vMix → Caudal, 1080p60, with the DefaultDuration fix | **Pass**: 60.0 fps, 0 drops of any reason, 0 reconnects, clean picture at ~6.3 Mbit/s; vMix showed program while `/play/vmix` played |
 | 3. Restart `caudal.exe` | **Pass**: vMix's input and the pull back in under 7 s |
 | 3. Restart vMix | **Pass**: the pull saw the reset, ended the stream after the 5 s grace and republished 4 s after vMix came back |
+| Both directions at once, before the output and reload fixes (`encoder_threads = 8`) | ~1 % of output frames dropped (about one keyframe skip a minute) |
+| Both directions at once, with all fixes, `encoder_threads` automatic | **Pass**: output 60.0 fps to vMix's 2 receivers, 0 drops; pull 60.0 fps, 0 drops, 0 reconnects, tally program; `caudal.exe` ~2 cores (output decode thread ~80 %, pull ~32 %) |
+| Reload a changed `[[omt.output]]` (`encoder_threads` 0 → 4 → 2 → 0) with a receiver connected | **Pass** with the reload fix: old sender stopped, new one started on the same port 1 ms later; the receiver reconnected within ~1 s and went on at 60 fps, 0 drops (it stalled at 0 frames before) |
 
 Found and what was done:
 
@@ -345,8 +345,17 @@ Found and what was done:
   a second of picture: the visible stutter). The machine was ~10 % busy;
   one `caudal.exe` thread sat at ~87 % of a core. With 8 threads the process
   uses ~1.25 cores and nothing drops. Same failure with vMix and OBS, so it
-  is ours. The automatic count should be raised for 1080p60; until then the
-  example config above sets 8.
+  is ours. Cause: `encoder_threads = 0` was passed on as 1, so the output's
+  one thread decoded the H.264 (`rusty_h264`, ~10-14 ms a 1080p picture
+  here) and VMX-encoded it (~8 ms on one thread) inside a 16.7 ms frame.
+  Fixed: 0 now picks half the hardware threads (1 to 8), and decoded
+  pictures are encoded and sent on a thread of their own. Same PC, own
+  build, 45 s of the same 1080p60 source into `omt recv` with the machine
+  ~50 % busy: before, 921 of 2704 frames dropped as `video_behind` (0.87
+  cores, one thread at 84 %); after, 0 dropped (1.43 cores: decoding 78 %,
+  encoder thread 10 % plus its workers), and 0 dropped even with
+  `encoder_threads = 1` (decoding 79 %, encoding 52 %). Decoding is now
+  the limit: `rusty_h264` decodes a picture on one thread.
 - **Pull published grey (fixed).** The VMX decode was correct: `omt recv
   --snapshot` decoded vMix cleanly, and a copy of what Caudal writes to
   ffmpeg's stdin held clean UYVY pictures. The Matroska `V_UNCOMPRESSED`
@@ -357,16 +366,33 @@ Found and what was done:
   carries DefaultDuration from the source's frame rate (`caudal-transcode`
   `MkvTrack::RawVideo::frame_ns`). The Mac check at 640x360 30 fps did not
   show it.
-- **Both directions at once**: the output then skips about one keyframe a
-  minute (~1 % of frames; `caudal.exe` ~1.7 cores: the output thread ~68 %,
-  the pull ~26 %; machine 29 %). Not fixed: the output's single main thread
-  has little headroom left; `encoder_threads` does not cover it.
-- **Reloading a changed `[[omt.output]]` stalls it (not fixed).** The new
-  sender starts before the old one is gone ("… is already announced here,
-  on port 6400"), retries after 5 s and starts, but the receiver that
-  reconnects gets 0 frames and OBS no longer lists the source (the old
-  sender's teardown seems to withdraw the shared mDNS name). A restart of
-  `caudal.exe` clears it. Reloading pulls worked.
+- **Both directions at once**: before the output fix the output skipped
+  about one keyframe a minute (~1 % of frames; `caudal.exe` ~1.7 cores: the
+  output thread ~68 %, the pull ~26 %; machine 29 %). With the output's
+  decode and encode on separate threads it ran 10 minutes with 0 drops in
+  both directions.
+- **Reloading a changed `[[omt.output]]` stalled it (fixed).** The new
+  sender started before the old one was gone ("… is already announced here,
+  on port 6400") and retried after 5 s; while it retried it threw away the
+  queued stream attach and track info, which the reader sends only once,
+  so once up it had nothing to encode: the receiver that reconnected got 0
+  frames, and OBS no longer listed the source. Now a restarted output's
+  worker waits for the old one of the same name to end (sender closed, name
+  withdrawn) before starting, and a sender that has to retry keeps the
+  latest attach and tracks. Regression tests in
+  `crates/caudal-omt/tests/output.rs`. Reloading pulls worked before.
+- **Stopping a pull waited for a connect in flight (fixed).** On Windows a
+  refused loopback connect is reported only after SYN retries (~2 s), and
+  the pull thread blocked in `Receiver::connect_address`, so shutdown took
+  ~0.5 s and `unreachable_source_retries_and_stops_promptly` failed in
+  Windows CI. Each attempt now runs on a short-lived thread that stopping
+  does not wait for (it ends within the connect timeout and drops whatever
+  it got). A cancellable connect in open-media-transport would make that
+  thread unnecessary.
+- **A pull's retry backoff reaches 30 s** while its source is gone, so a
+  source that comes back (vMix reopened after ~35 minutes) can take up to
+  30 s to be picked up. Not changed; reconnecting as soon as discovery sees
+  the name again would make it immediate.
 - **Ports**: when vMix's OMT output starts first it takes 6400 and Caudal's
   output moves to 6401 by itself; nothing to configure.
 - vMix's own OMT log repeats an mDNS "unreachable host" socket error every

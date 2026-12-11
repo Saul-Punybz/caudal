@@ -35,10 +35,16 @@ fn init_logs() {
 }
 
 fn ffmpeg_running(stream: &str) -> bool {
-    std::process::Command::new("pgrep")
-        .args(["-f", &format!("service_name={stream} pipe:1")])
+    let needle = format!("service_name={stream} pipe:1");
+    // Windows has no pgrep: ask CIM for ffmpeg's command lines instead.
+    #[cfg(windows)]
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "(Get-CimInstance Win32_Process -Filter \"Name = 'ffmpeg.exe'\").CommandLine"])
         .output()
-        .is_ok_and(|o| !o.stdout.is_empty())
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&needle));
+    #[cfg(not(windows))]
+    let out = std::process::Command::new("pgrep").args(["-f", &needle]).output().map(|o| !o.stdout.is_empty());
+    out.expect("could not list processes")
 }
 
 async fn wait_for<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {

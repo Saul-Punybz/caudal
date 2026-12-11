@@ -227,6 +227,89 @@ Not verified:
 - 10-bit and alpha (not supported), and everything in the Security table
   above (not enforced).
 
+## Test run on a Windows PC with vMix (not done yet)
+
+CI covers Windows as far as a runner without a GPU can: the `caudal-omt`
+loopback tests and, in the smoke test, `caudal.exe` sending a stream out as
+OMT and pulling it back in (`.github/workflows/windows.yml`). That is our
+sender against our receiver. **vMix on Windows has never been tried**; it
+needs a PC with a graphics card, and this is the run to do there. Write the
+results down in this file, including what failed.
+
+Needs: Windows 10/11 x64 with a GPU, a vMix version with OMT inputs and
+outputs, `caudal.exe` (the `caudal-windows-x86_64` artifact of a Windows
+CI run on `main`), ffmpeg (`docs/WINDOWS.md`), and the firewall rule from
+`docs/WINDOWS.md` (OMT senders listen on TCP 6400-6600; mDNS is UDP 5353).
+
+`C:\Caudal\caudal.toml`:
+
+```toml
+[server]
+http_bind = "0.0.0.0:8080"
+
+[transcode]
+ffmpeg = 'C:\ffmpeg\bin\ffmpeg.exe'
+
+# A test picture to send to vMix (the ffmpeg line below feeds it).
+[[udp.pull]]
+stream = "bars"
+url = "udp://127.0.0.1:5000"
+
+[[omt.output]]
+stream = "bars"
+name = "Caudal Bars"
+```
+
+```powershell
+C:\Caudal\caudal.exe doctor --config C:\Caudal\caudal.toml
+C:\Caudal\caudal.exe --config C:\Caudal\caudal.toml
+# in a second window: 1080p60 bars + tone
+ffmpeg -re -f lavfi -i testsrc2=size=1920x1080:rate=60 -f lavfi -i sine=frequency=440:sample_rate=48000 -c:v libx264 -preset veryfast -g 60 -b:v 8M -c:a aac -f mpegts "udp://127.0.0.1:5000?pkt_size=1316"
+```
+
+1. **Caudal → vMix.** In vMix add an OMT input and pick
+   `<PC NAME> (Caudal Bars)`. Check: it is listed by name (mDNS), picture
+   and tone play, 60 fps without stutter for 10 minutes. Put it on Preview,
+   then on Output, and read
+   `curl.exe http://127.0.0.1:8080/api/v1/streams/bars`: `omt.outputs[0]`
+   must show `receivers` 1, `frames_sent` growing, `dropped` at 0 and
+   `tally` following vMix.
+2. **vMix → Caudal.** Turn on an OMT output in vMix.
+   `curl.exe http://127.0.0.1:8080/api/v1/omt/sources` must list it. Add
+   the pull with the `name` it reports, then apply it without a restart:
+
+   ```toml
+   [[omt.pull]]
+   stream = "vmix"
+   source = "<PC NAME> (<vMix output name>)"
+   ```
+
+   ```powershell
+   curl.exe -X POST http://127.0.0.1:8080/api/v1/config/reload
+   ```
+
+   Open `http://127.0.0.1:8080/play/vmix`. Check: picture and sound in
+   sync, and after 10 minutes `omt.pull` in
+   `/api/v1/streams/vmix` shows `video_in` at vMix's frame rate, every
+   `dropped` counter at 0 and `reconnects` 0. vMix should show the output
+   as on program while the page plays (our tally).
+3. **Restart each side once.** Close and reopen vMix (the pull must come
+   back by itself; under 5 s the stream stays up), then stop and start
+   `caudal.exe` (vMix's input must come back).
+4. **Record**: Windows and vMix versions, the graphics card, resolution and
+   frame rate, `caudal.exe` and `ffmpeg.exe` CPU in Task Manager during
+   each direction, and anything vMix shows differently from a vMix-to-vMix
+   OMT link. If the vMix output is 10-bit or has alpha, note what arrived
+   (Caudal carries 8-bit without alpha today).
+
+To keep the raw result of step 2 for inspection, the ignored test writes
+what Caudal publishes to `pull.h264` / `pull.aac` (needs Rust on the PC):
+
+```powershell
+$env:CAUDAL_OMT_SOURCE = "omt://127.0.0.1:<port>"; $env:CAUDAL_OMT_OUT = "<dir>"
+cargo test -p caudal-omt --test pull -- --ignored external
+```
+
 ## Benchmarks and soak
 
 - **CPU at 1080p60**: `bench.yml` with input `omt = ingest,output` runs

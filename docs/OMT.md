@@ -13,6 +13,12 @@ Milestone 12 adds it to Caudal in both directions:
   rendition, `name+label`) out as an OMT source that vMix/OBS can pick.
 - A source list (`GET /api/v1/omt/sources`), per-stream OMT fields in the
   stream API, `caudal_omt_*` metrics, tally both ways, and live reload.
+- Management from the API and the dashboard: add or remove a pull
+  (`POST/DELETE /api/v1/pulls`, by source name or `omt://` address) and an
+  output (`GET/POST/DELETE /api/v1/omt/outputs`). The dashboard's Ingest
+  page lists the sources on the network with an **Add** button each, plus
+  an "Add by address" field and the OMT pulls with their live status; a
+  stream's Outputs tab has an **OMT output** card to enable or disable it.
 
 The protocol crates (`open-media-transport`, `vmx-codec`) are our own, MIT OR
 Apache-2.0, pure Rust, pinned to a commit of
@@ -68,7 +74,7 @@ tries again.
 
 | key | default | |
 |---|---|---|
-| `stream` | required | Stream name to publish. Unique among pulls, and not also a `[[channel]]`, `[[failover]]` or `[[rtsp.pull]]` stream. |
+| `stream` | required | Stream name to publish. Unique among pulls of every kind (`[[rtsp.pull]]`, `[[srt.pull]]`, ...), and not also a `[[channel]]` or `[[failover]]` stream. |
 | `source` / `url` | one required | `source`: the full name `MACHINE (Name)`. `url`: `omt://host:port`. Exactly one. |
 | `quality` | `default` | Suggested to the sender with the video subscription. |
 | `video_kbps` | 6000 | 100..=200000. |
@@ -138,6 +144,78 @@ are unchanged:
 }
 ```
 
+### Adding and removing pulls and outputs
+
+These edit `caudal.toml` and apply it, like the other pull and push routes
+(`docs/STREAM-API.md`): the file is changed with its comments and layout
+kept, validated exactly as at startup, written atomically, then reloaded.
+A refused edit never touches the file. Success is `200` with the reload
+report (`{"applied": [...], "restarted": [...], "requires_restart": [...]}`;
+`omt.pull` / `omt.output` in `applied`). Errors are `{"error": "..."}`:
+`400` invalid (bad stream name, stream already pulled, a name with
+parentheses...), `409` the same entry exists (or no `--config` file to
+edit), `404` nothing to remove. Behind the `[admin]` login and its CSRF
+check like the rest of the management API.
+
+**Pull** — `POST /api/v1/pulls` with `stream` and either `source` (the full
+name from `/api/v1/omt/sources`; the pull follows the source if its address
+changes) or `url` (`omt://host:port`; any other pull scheme works too and
+goes to its own section):
+
+```sh
+curl -X POST http://127.0.0.1:8080/api/v1/pulls -H 'content-type: application/json' \
+  -d '{"stream": "vmix", "source": "STUDIO-PC (vMix - Output 1)"}'
+curl -X POST http://127.0.0.1:8080/api/v1/pulls -H 'content-type: application/json' \
+  -d '{"stream": "cam2", "url": "omt://10.0.0.7:6400"}'
+```
+
+`GET /api/v1/pulls` lists OMT pulls with the others, `section`
+`"[[omt.pull]]"` and `url` the address or the source name:
+
+```json
+{"stream": "vmix", "url": "STUDIO-PC (vMix - Output 1)", "section": "[[omt.pull]]",
+ "on_demand": false, "state": "live", "viewers": 0}
+```
+
+`DELETE /api/v1/pulls/{stream}` removes it (`?url=` narrows to one entry; it
+matches the source name too):
+
+```sh
+curl -X DELETE http://127.0.0.1:8080/api/v1/pulls/vmix
+```
+
+**Output** — `POST /api/v1/omt/outputs` with `stream` and `name`
+(announced as `MACHINE (name)`), optionally `quality` (`default`, `low`,
+`medium`, `high`) and `encoder_threads` (0-64):
+
+```sh
+curl -X POST http://127.0.0.1:8080/api/v1/omt/outputs -H 'content-type: application/json' \
+  -d '{"stream": "program", "name": "Caudal Program", "encoder_threads": 8}'
+```
+
+`GET /api/v1/omt/outputs` lists every `[[omt.output]]` with its live
+`status` (the same object as the stream API's `omt.outputs[]`; `null`
+until it runs):
+
+```json
+[{"stream": "program", "name": "Caudal Program", "quality": "default", "encoder_threads": 8,
+  "status": {"name": "Caudal Program", "full_name": "CAUDAL-HOST (Caudal Program)",
+             "url": "omt://CAUDAL-HOST:6401", "receivers": 1, "frames_sent": 3600,
+             "dropped": {...}, "tally": {"preview": false, "program": true}}}]
+```
+
+`DELETE /api/v1/omt/outputs/{stream}` removes the stream's outputs;
+`?name=` only the one with that name:
+
+```sh
+curl -X DELETE 'http://127.0.0.1:8080/api/v1/omt/outputs/program?name=Caudal%20Program'
+```
+
+Other keys (`quality`, `video_kbps`, `follow_redirects`, `allowed_sources`
+for pulls; `bind`, `allow`, `max_connections` for outputs) are set in the
+file; an entry edited by hand is listed and removed by the API like any
+other.
+
 ## Metrics
 
 Pulls are labelled `stream`; outputs `stream` and `output` (the source name).
@@ -196,7 +274,9 @@ Until then, the firewall/VLAN is the control. The list lives in
   output is still being built, so its exact audio handling is documented
   when it lands.
 - No VMX passthrough (pull → output without decoding), no relay, no VMX
-  recording, no discovery-server mode inside Caudal, no UI picker: later.
+  recording, no discovery-server mode inside Caudal: later. The dashboard
+  and API add pulls and outputs with their basic keys; the rest
+  (bitrates, security keys, `bind`) are edited in the file.
 
 ## What is verified, and what is not
 

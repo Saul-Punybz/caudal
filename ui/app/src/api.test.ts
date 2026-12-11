@@ -20,6 +20,14 @@ import {
   listPulls,
   listPushes,
   listAutoPushes,
+  addPull,
+  removePull,
+  listOmtSources,
+  listOmtOutputs,
+  addOmtOutput,
+  removeOmtOutput,
+  omtStreamName,
+  totalDropped,
   type ChannelStatus,
   type Recording,
   type RestreamStatus,
@@ -421,5 +429,102 @@ describe('pulls and pushes', () => {
     await expect(listPulls()).resolves.toEqual([]);
     await expect(listPushes()).resolves.toEqual([]);
     await expect(listAutoPushes()).resolves.toEqual([]);
+    await expect(listOmtOutputs()).resolves.toEqual([]);
+  });
+
+  it('adds a pull by URL or OMT source name, with the CSRF token', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(200, { applied: ['omt.pull'] }));
+    vi.stubGlobal('fetch', fetchMock);
+    setCsrfToken('csrf-2');
+    await addPull({ stream: 'vmix', source: 'STUDIO (vMix - Output 1)' });
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/pulls',
+      expect.objectContaining({
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-csrf-token': 'csrf-2' },
+        body: JSON.stringify({ stream: 'vmix', source: 'STUDIO (vMix - Output 1)' }),
+      }),
+    );
+    await addPull({ stream: 'cam', url: 'omt://10.0.0.7:6400' });
+    expect(fetchMock.mock.calls[1][1].body).toBe(JSON.stringify({ stream: 'cam', url: 'omt://10.0.0.7:6400' }));
+  });
+
+  it("surfaces the server's refusal as the error message", async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(jsonResponse(400, { error: '[[omt.pull]] duplicate stream `vmix`' }, false)),
+    );
+    await expect(addPull({ stream: 'vmix', url: 'omt://h:1' })).rejects.toMatchObject({
+      status: 400,
+      message: '[[omt.pull]] duplicate stream `vmix`',
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({ ok: false, status: 422, json: async () => Promise.reject(new Error('text')) }),
+    );
+    await expect(addOmtOutput({ stream: 's', name: 'n' })).rejects.toMatchObject({
+      status: 422,
+      message: '/api/v1/omt/outputs returned 422',
+    });
+  });
+
+  it('removes pulls and OMT outputs with DELETE, URL-encoded', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(200, {}));
+    vi.stubGlobal('fetch', fetchMock);
+    await removePull('obs', 'STUDIO (OBS)');
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/pulls/obs?url=STUDIO%20(OBS)');
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'DELETE' });
+    await removePull('cam 1');
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/pulls/cam%201');
+    await removeOmtOutput('show', 'Show Out');
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/omt/outputs/show?name=Show%20Out');
+    await removeOmtOutput('show');
+    expect(fetchMock.mock.calls[3][0]).toBe('/api/v1/omt/outputs/show');
+  });
+});
+
+describe('OMT', () => {
+  const source = {
+    name: 'STUDIO-PC (Camera 1)',
+    host: 'studio-pc.local.',
+    port: 6400,
+    addresses: ['192.168.1.20'],
+    url: 'omt://192.168.1.20:6400',
+  };
+
+  it('lists sources, and a 503 carries the reason', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(200, [source])));
+    await expect(listOmtSources()).resolves.toEqual([source]);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(jsonResponse(503, { error: 'OMT discovery could not start' }, false)),
+    );
+    await expect(listOmtSources()).rejects.toMatchObject({ status: 503, message: 'OMT discovery could not start' });
+  });
+
+  it('lists outputs and enables one', async () => {
+    const output = { stream: 'show', name: 'Show', quality: 'default', encoder_threads: 0, status: null };
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(200, [output]));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(listOmtOutputs()).resolves.toEqual([output]);
+    await addOmtOutput({ stream: 'show', name: 'Show', encoder_threads: 8 });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/v1/omt/outputs',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ stream: 'show', name: 'Show', encoder_threads: 8 }) }),
+    );
+  });
+
+  it('derives a valid stream name from a source name', () => {
+    expect(omtStreamName('NORBAK-WS (vMix - Output 1)')).toBe('vmix-output-1');
+    expect(omtStreamName('HOST (AgentTest)')).toBe('agenttest');
+    expect(omtStreamName('MAC (Ünïcode ✓ Cam)')).toBe('n-code-cam');
+    expect(omtStreamName('no parentheses')).toBe('no-parentheses');
+    expect(omtStreamName('HOST ()')).toBe('omt');
+    expect(omtStreamName(`H (${'a'.repeat(200)})`)).toHaveLength(128);
+  });
+
+  it('adds up drops across reasons', () => {
+    expect(totalDropped({ behind: 2, decode: 0, queue_full: 3 })).toBe(5);
+    expect(totalDropped({})).toBe(0);
   });
 });

@@ -172,7 +172,7 @@ struct OmtPullJson {
 }
 
 #[derive(Debug, Serialize)]
-struct OmtOutputJson {
+pub(crate) struct OmtOutputJson {
     name: String,
     /// `MACHINE (name)`, once announced.
     full_name: Option<String>,
@@ -191,7 +191,6 @@ struct OmtTallyJson {
 }
 
 fn omt_stream_json(omt: &crate::omt::OmtRuntime, stream: &str) -> Option<OmtStreamJson> {
-    use std::sync::atomic::Ordering::Relaxed;
     let pull = omt.pulls().into_iter().find(|p| p.stream == stream).map(|p| {
         let st = p.stats.snapshot();
         OmtPullJson {
@@ -206,21 +205,24 @@ fn omt_stream_json(omt: &crate::omt::OmtRuntime, stream: &str) -> Option<OmtStre
             tally: OmtTallyJson { preview: st.tally.preview, program: st.tally.program },
         }
     });
-    let outputs: Vec<OmtOutputJson> = omt
-        .outputs()
-        .into_iter()
-        .filter(|o| o.stream == stream)
-        .map(|o| OmtOutputJson {
-            name: o.name.clone(),
-            full_name: o.stats.full_name(),
-            url: o.stats.url(),
-            receivers: o.stats.receivers.load(Relaxed),
-            frames_sent: o.stats.video_sent.load(Relaxed),
-            dropped: o.stats.dropped().into_iter().collect(),
-            tally: OmtTallyJson { preview: o.stats.preview.load(Relaxed), program: o.stats.program.load(Relaxed) },
-        })
-        .collect();
+    let outputs: Vec<OmtOutputJson> =
+        omt.outputs().iter().filter(|o| o.stream == stream).map(omt_output_json).collect();
     (pull.is_some() || !outputs.is_empty()).then_some(OmtStreamJson { pull, outputs })
+}
+
+/// One running output's status, as the stream API and
+/// `GET /api/v1/omt/outputs` show it.
+pub(crate) fn omt_output_json(o: &caudal_omt::OutputStatus) -> OmtOutputJson {
+    use std::sync::atomic::Ordering::Relaxed;
+    OmtOutputJson {
+        name: o.name.clone(),
+        full_name: o.stats.full_name(),
+        url: o.stats.url(),
+        receivers: o.stats.receivers.load(Relaxed),
+        frames_sent: o.stats.video_sent.load(Relaxed),
+        dropped: o.stats.dropped().into_iter().collect(),
+        tally: OmtTallyJson { preview: o.stats.preview.load(Relaxed), program: o.stats.program.load(Relaxed) },
+    }
 }
 
 impl StreamJson {

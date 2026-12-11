@@ -73,10 +73,31 @@ async fn reload_config(State(state): State<ReloadState>) -> Response {
 #[derive(Debug, Deserialize)]
 struct EntryBody {
     stream: String,
-    url: String,
+    #[serde(default)]
+    url: Option<String>,
+    /// Pulls only: an OMT source by its full name `MACHINE (Name)`, as
+    /// `GET /api/v1/omt/sources` lists it (instead of `url`).
+    #[serde(default)]
+    source: Option<String>,
     /// `whip://` pushes only: the endpoint's bearer token.
     #[serde(default)]
     token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OmtOutputBody {
+    stream: String,
+    name: String,
+    #[serde(default)]
+    quality: Option<crate::config::OmtQuality>,
+    #[serde(default)]
+    encoder_threads: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoveOmtOutputQuery {
+    /// Only the output with this name; absent: every one of the stream.
+    name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,20 +219,83 @@ async fn toggle_auto_push(State(state): State<ReloadState>, Path((index, action)
     }
 }
 
+/// `POST /api/v1/pulls` `{stream, url}`, or `{stream, source}` for an OMT
+/// source by name (`[[omt.pull]] source`).
 async fn add_pull(State(state): State<ReloadState>, Json(b): Json<EntryBody>) -> Response {
-    let kind = match Kind::for_pull(&b.url) {
-        Ok(k) => k,
-        Err(e) => return error(StatusCode::BAD_REQUEST, e),
-    };
-    edit_config(&state, "add pull", |t| config_edit::add(t, kind, &b.stream, &b.url)).await
+    match (&b.url, &b.source) {
+        (Some(_), Some(_)) => error(StatusCode::BAD_REQUEST, "set either `url` or `source`, not both"),
+        (None, None) => {
+            error(StatusCode::BAD_REQUEST, "needs `url`, or `source` (an OMT source's full name \"MACHINE (Name)\")")
+        }
+        (None, Some(source)) => {
+            edit_config(&state, "add pull", |t| config_edit::add_omt_source(t, &b.stream, source)).await
+        }
+        (Some(url), None) => {
+            let kind = match Kind::for_pull(url) {
+                Ok(k) => k,
+                Err(e) => return error(StatusCode::BAD_REQUEST, e),
+            };
+            edit_config(&state, "add pull", |t| config_edit::add(t, kind, &b.stream, url)).await
+        }
+    }
 }
 
 async fn add_push(State(state): State<ReloadState>, Json(b): Json<EntryBody>) -> Response {
-    let kind = match Kind::for_push(&b.url) {
+    if b.source.is_some() {
+        return error(StatusCode::BAD_REQUEST, "`source` only applies to pulls");
+    }
+    let Some(url) = b.url.as_deref() else { return error(StatusCode::BAD_REQUEST, "`url` is required") };
+    let kind = match Kind::for_push(url) {
         Ok(k) => k,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
-    edit_config(&state, "add push", |t| config_edit::add_with(t, kind, &b.stream, &b.url, b.token.as_deref())).await
+    edit_config(&state, "add push", |t| config_edit::add_with(t, kind, &b.stream, url, b.token.as_deref())).await
+}
+
+/// One row of `GET /api/v1/omt/outputs`: the configured output and, once
+/// it runs, its live status (the same object as the stream API's
+/// `omt.outputs[]`).
+#[derive(Debug, Serialize)]
+struct OmtOutputRowJson {
+    #[serde(flatten)]
+    config: config_edit::OmtOutputRow,
+    status: Option<crate::api::OmtOutputJson>,
+}
+
+async fn list_omt_outputs(State(state): State<ReloadState>) -> Json<Vec<OmtOutputRowJson>> {
+    let running = state.supervisor.omt().outputs();
+    let rows = config_edit::list_omt_outputs(&current(&state))
+        .into_iter()
+        .map(|config| OmtOutputRowJson {
+            status: running
+                .iter()
+                .find(|o| o.name == config.name && o.stream == config.stream)
+                .map(crate::api::omt_output_json),
+            config,
+        })
+        .collect();
+    Json(rows)
+}
+
+async fn add_omt_output(State(state): State<ReloadState>, Json(b): Json<OmtOutputBody>) -> Response {
+    let add = config_edit::OmtOutputAdd {
+        stream: &b.stream,
+        name: &b.name,
+        quality: b.quality,
+        encoder_threads: b.encoder_threads,
+    };
+    edit_config(&state, "add omt output", |t| config_edit::add_omt_output(t, add)).await
+}
+
+async fn remove_omt_output(
+    State(state): State<ReloadState>,
+    Path(stream): Path<String>,
+    Query(q): Query<RemoveOmtOutputQuery>,
+) -> Response {
+    edit_config(&state, "remove omt output", |t| {
+        config_edit::remove_omt_output(t, &stream, q.name.as_deref()).map(|(t, _)| t)
+    })
+    .await
 }
 
 /// Removes from every kind in `kinds`; `NotFound` only when none matched.
@@ -257,6 +341,8 @@ pub fn router(state: ReloadState) -> Router {
         .route("/api/v1/pulls/{stream}", delete(remove_pull))
         .route("/api/v1/pushes", get(list_pushes).post(add_push))
         .route("/api/v1/pushes/{stream}", delete(remove_push))
+        .route("/api/v1/omt/outputs", get(list_omt_outputs).post(add_omt_output))
+        .route("/api/v1/omt/outputs/{stream}", delete(remove_omt_output))
         .route("/api/v1/auto-pushes", get(list_auto_pushes))
         .route("/api/v1/stream-keys", get(list_stream_keys))
         .route("/api/v1/auto-pushes/{index}/{action}", post(toggle_auto_push))
@@ -559,6 +645,106 @@ mod tests {
         let (st, _) = call(&app, "POST", "/api/v1/config/reload", None).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(call(&app, "GET", "/api/v1/auto-pushes", None).await.1, serde_json::json!([]));
+    }
+
+    /// OMT pulls (by `omt://` URL and by source name) and OMT outputs over
+    /// the API. A discovery server on a closed loopback port keeps the test
+    /// off mDNS announcements (outputs register with the server only); the
+    /// pulls point at closed ports and only ever fail to connect.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn omt_pulls_and_outputs_over_the_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("caudal.toml");
+        let original = "# omt box\n[rtmp]\nbind = \"127.0.0.1:0\"\n[srt]\nbind = \"127.0.0.1:0\"\n\
+                        [omt]\ndiscovery_server = \"omt://127.0.0.1:9\" # no LAN announce in tests\n";
+        std::fs::write(&path, original).unwrap();
+        let started = Supervisor::start(&crate::config::load(&path).unwrap(), caudal_core::Registry::new());
+        let supervisor = started.supervisor.clone();
+        let app = router(ReloadState {
+            supervisor: started.supervisor,
+            config_path: Some(path.clone()),
+            edits: Default::default(),
+        });
+
+        let (st, body) =
+            call(&app, "POST", "/api/v1/pulls", Some(r#"{"stream":"vmix","url":"omt://127.0.0.1:1"}"#)).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(body["applied"].as_array().unwrap().iter().any(|a| a == "omt.pull"), "{body}");
+        let by_name = r#"{"stream":"obs","source":"STUDIO-PC (OBS Program)"}"#;
+        assert_eq!(call(&app, "POST", "/api/v1/pulls", Some(by_name)).await.0, StatusCode::OK);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# omt box\n") && text.contains("# no LAN announce in tests"), "{text}");
+        assert_eq!(supervisor.omt().pulls().len(), 2, "both pulls run");
+
+        let (_, list) = call(&app, "GET", "/api/v1/pulls", None).await;
+        assert_eq!(
+            list,
+            serde_json::json!([
+                {"stream": "vmix", "url": "omt://127.0.0.1:1", "section": "[[omt.pull]]", "on_demand": false, "state": "connecting", "viewers": 0},
+                {"stream": "obs", "url": "STUDIO-PC (OBS Program)", "section": "[[omt.pull]]", "on_demand": false, "state": "connecting", "viewers": 0},
+            ])
+        );
+
+        // Refusals, none of which touches the file.
+        let before = std::fs::read_to_string(&path).unwrap();
+        for (body, want) in [
+            (by_name, StatusCode::CONFLICT),
+            (r#"{"stream":"obs","source":"STUDIO-PC (Other)"}"#, StatusCode::BAD_REQUEST),
+            (r#"{"stream":"x","source":"no-machine"}"#, StatusCode::BAD_REQUEST),
+            (r#"{"stream":"x","url":"omt://h:1","source":"A (B)"}"#, StatusCode::BAD_REQUEST),
+            (r#"{"stream":"x"}"#, StatusCode::BAD_REQUEST),
+            (r#"{"stream":"bad name","url":"omt://127.0.0.1:2"}"#, StatusCode::BAD_REQUEST),
+            (r#"{"stream":"x","url":"omt://no-port"}"#, StatusCode::BAD_REQUEST),
+        ] {
+            let (st, res) = call(&app, "POST", "/api/v1/pulls", Some(body)).await;
+            assert_eq!(st, want, "{body}: {res}");
+            assert!(res["error"].is_string(), "{body}: {res}");
+        }
+        let srt_too = r#"{"stream":"vmix","url":"srt://127.0.0.1:9"}"#;
+        let (st, res) = call(&app, "POST", "/api/v1/pulls", Some(srt_too)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "one pull per stream: {res}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "a refused edit never writes");
+
+        // Outputs.
+        let add = r#"{"stream":"vmix","name":"Agent Test Out","quality":"high","encoder_threads":2}"#;
+        let (st, body) = call(&app, "POST", "/api/v1/omt/outputs", Some(add)).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(body["applied"].as_array().unwrap().iter().any(|a| a == "omt.output"), "{body}");
+        let out = &supervisor.current_config().omt.output[0];
+        assert_eq!((out.name.as_str(), out.encoder_threads), ("Agent Test Out", 2));
+        assert_eq!(call(&app, "POST", "/api/v1/omt/outputs", Some(add)).await.0, StatusCode::CONFLICT);
+        let parens = r#"{"stream":"vmix","name":"Out (2)"}"#;
+        assert_eq!(call(&app, "POST", "/api/v1/omt/outputs", Some(parens)).await.0, StatusCode::BAD_REQUEST);
+        let plain = r#"{"stream":"obs","name":"Agent Test Plain"}"#;
+        assert_eq!(call(&app, "POST", "/api/v1/omt/outputs", Some(plain)).await.0, StatusCode::OK);
+
+        let (st, list) = call(&app, "GET", "/api/v1/omt/outputs", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(list[0]["stream"], "vmix");
+        assert_eq!((list[0]["quality"].as_str(), list[0]["encoder_threads"].as_u64()), (Some("high"), Some(2)));
+        assert_eq!(
+            (list[1]["name"].as_str(), list[1]["quality"].as_str()),
+            (Some("Agent Test Plain"), Some("default"))
+        );
+        assert_eq!(list[0]["status"]["name"], "Agent Test Out", "running: {list}");
+        assert_eq!(list[0]["status"]["receivers"], 0);
+
+        let uri = "/api/v1/omt/outputs/vmix?name=Nope";
+        assert_eq!(call(&app, "DELETE", uri, None).await.0, StatusCode::NOT_FOUND);
+        let uri = "/api/v1/omt/outputs/vmix?name=Agent%20Test%20Out";
+        assert_eq!(call(&app, "DELETE", uri, None).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "DELETE", "/api/v1/omt/outputs/obs", None).await.0, StatusCode::OK);
+        assert!(supervisor.current_config().omt.output.is_empty());
+        assert_eq!(call(&app, "GET", "/api/v1/omt/outputs", None).await.1, serde_json::json!([]));
+
+        // Remove one pull by its source name, the other by stream.
+        let uri = "/api/v1/pulls/obs?url=STUDIO-PC%20(OBS%20Program)";
+        assert_eq!(call(&app, "DELETE", uri, None).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "DELETE", "/api/v1/pulls/vmix", None).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "DELETE", "/api/v1/pulls/vmix", None).await.0, StatusCode::NOT_FOUND);
+        assert!(supervisor.omt().pulls().is_empty());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# omt box\n") && text.contains("# no LAN announce in tests"), "{text}");
     }
 
     #[tokio::test]

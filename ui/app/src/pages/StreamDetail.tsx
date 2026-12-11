@@ -9,6 +9,7 @@ import { WebRtcPlayer } from '../components/WebRtcPlayer';
 import { MoqPlayer } from '../components/MoqPlayer';
 import { CopyRow } from '../components/CopyRow';
 import { ViewersPanel } from '../components/ViewersPanel';
+import { OmtOutputCard } from '../components/OmtOutputCard';
 import { ErrorBanner, ErrorState } from '../components/ErrorState';
 import { formatCount, formatSeconds, summarizeTrack } from '../format';
 
@@ -230,6 +231,7 @@ export function StreamDetail() {
                 />
               )}
               <CopyRow icon="swap_calls" label="SRT" tag="coming soon" url="not yet available" disabled />
+              <OmtOutputCard stream={stream.name} />
             </div>
           )}
 

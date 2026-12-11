@@ -737,6 +737,7 @@ fn check_hook_hosts(cfg: &Config, resolve: impl Fn(&str, u16) -> io::Result<Vec<
 /// A conservative floor: one fd per HTTP/RTMP/SRT connection plus files
 /// for HLS segments and recordings. A busy server needs far more; this
 /// only catches the default (usually 256 or 1024) that guarantees trouble.
+#[cfg(unix)]
 const RECOMMENDED_NOFILE: u64 = 4096;
 
 #[cfg(unix)]

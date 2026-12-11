@@ -33,6 +33,9 @@ export interface Stream {
   name: string;
   tracks: Track[];
   stats: StreamStats;
+  /** Only on a stream an `[[omt.pull]]` publishes or an `[[omt.output]]`
+   * sends (docs/OMT.md). */
+  omt?: OmtStream;
 }
 
 export class ApiError extends Error {
@@ -404,4 +407,154 @@ export interface AutoPushRule {
 /** GET /api/v1/auto-pushes — each `[[push.auto]]` rule with what it runs now. */
 export function listAutoPushes(): Promise<AutoPushRule[]> {
   return getJsonFeature<AutoPushRule[]>('/api/v1/auto-pushes', []);
+}
+
+/** A write to the config API (`crates/caudal/src/reload.rs`): the file is
+ * edited, validated and reloaded. Refusals carry `{ error }`, which becomes
+ * the ApiError's message so the screen can say why. */
+async function sendConfig(path: string, method: 'POST' | 'DELETE', body?: unknown): Promise<void> {
+  const init: RequestInit = { method };
+  if (body !== undefined) {
+    init.headers = { 'content-type': 'application/json' };
+    init.body = JSON.stringify(body);
+  }
+  const res = await request(path, init);
+  if (!res.ok) throw await errorFrom(path, res);
+}
+
+/** An ApiError whose message is the server's `{ error }` when there is one. */
+async function errorFrom(path: string, res: Response): Promise<ApiError> {
+  let message = `${path} returned ${res.status}`;
+  try {
+    const err = (await res.json()) as { error?: unknown };
+    if (typeof err?.error === 'string') message = err.error;
+  } catch {
+    // Not JSON (a 422 from a malformed body is plain text): keep the status.
+  }
+  return new ApiError(message, res.status);
+}
+
+/** POST /api/v1/pulls — by URL (any pull scheme, `omt://host:port`
+ * included) or, for OMT, by the source's full name `MACHINE (Name)`. */
+export function addPull(pull: { stream: string; url: string } | { stream: string; source: string }): Promise<void> {
+  return sendConfig('/api/v1/pulls', 'POST', pull);
+}
+
+/** DELETE /api/v1/pulls/{stream}[?url=] — `url` also matches an OMT pull's
+ * source name. */
+export function removePull(stream: string, url?: string): Promise<void> {
+  const base = `/api/v1/pulls/${encodeURIComponent(stream)}`;
+  return sendConfig(url ? `${base}?url=${encodeURIComponent(url)}` : base, 'DELETE');
+}
+
+// ---- Open Media Transport (docs/OMT.md) ----
+
+export interface OmtSource {
+  /** `MACHINE (Name)`: what a pull's `source` takes. */
+  name: string;
+  host: string;
+  port: number;
+  addresses: string[];
+  /** `omt://address:port`: what a pull's `url` takes. */
+  url: string;
+}
+
+export interface OmtTally {
+  preview: boolean;
+  program: boolean;
+}
+
+export interface OmtPullStatus {
+  source: string;
+  connected: boolean;
+  video_in: number;
+  audio_in: number;
+  bytes_in: number;
+  reconnects: number;
+  publishes: number;
+  /** Frames dropped, by reason. */
+  dropped: Record<string, number>;
+  /** What Caudal tells the source. */
+  tally: OmtTally;
+}
+
+export interface OmtOutputStatus {
+  name: string;
+  /** `MACHINE (name)`, once announced. */
+  full_name: string | null;
+  /** `omt://MACHINE:port`, once listening. */
+  url: string | null;
+  receivers: number;
+  frames_sent: number;
+  dropped: Record<string, number>;
+  /** What receivers tell Caudal. */
+  tally: OmtTally;
+}
+
+export interface OmtStream {
+  pull: OmtPullStatus | null;
+  outputs: OmtOutputStatus[];
+}
+
+export type OmtQuality = 'default' | 'low' | 'medium' | 'high';
+
+export interface OmtOutput {
+  stream: string;
+  name: string;
+  quality: OmtQuality;
+  encoder_threads: number;
+  /** `null` until the output runs. */
+  status: OmtOutputStatus | null;
+}
+
+/** GET /api/v1/omt/sources — the first call starts discovery and takes
+ * about 1.5 s. A 503 (discovery cannot start) is an ApiError with the
+ * server's reason. */
+export async function listOmtSources(): Promise<OmtSource[]> {
+  const path = '/api/v1/omt/sources';
+  const res = await request(path, { headers: { accept: 'application/json' } });
+  if (!res.ok) throw await errorFrom(path, res);
+  return (await res.json()) as OmtSource[];
+}
+
+/** GET /api/v1/omt/outputs. Empty when the server runs without the route. */
+export function listOmtOutputs(): Promise<OmtOutput[]> {
+  return getJsonFeature<OmtOutput[]>('/api/v1/omt/outputs', []);
+}
+
+/** POST /api/v1/omt/outputs — sends `stream` out as the OMT source `name`,
+ * which receivers list as `MACHINE (name)`. */
+export function addOmtOutput(output: {
+  stream: string;
+  name: string;
+  quality?: OmtQuality;
+  encoder_threads?: number;
+}): Promise<void> {
+  return sendConfig('/api/v1/omt/outputs', 'POST', output);
+}
+
+/** DELETE /api/v1/omt/outputs/{stream}[?name=] — every output of the
+ * stream, or only the one called `name`. */
+export function removeOmtOutput(stream: string, name?: string): Promise<void> {
+  const base = `/api/v1/omt/outputs/${encodeURIComponent(stream)}`;
+  return sendConfig(name ? `${base}?name=${encodeURIComponent(name)}` : base, 'DELETE');
+}
+
+/** A stream name for an OMT source: the part in parentheses of
+ * `MACHINE (Name)`, lower-cased, with anything a stream name cannot hold
+ * (A-Z a-z 0-9 _ - . +, at most 128) turned into `-`. */
+export function omtStreamName(source: string): string {
+  const inner = /\(([^()]*)\)\s*$/.exec(source)?.[1] ?? source;
+  const name = inner
+    .toLowerCase()
+    .replace(/[^a-z0-9_.+-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-.]+|-+$/g, '')
+    .slice(0, 128);
+  return name || 'omt';
+}
+
+/** Every dropped frame, whatever the reason. */
+export function totalDropped(dropped: Record<string, number>): number {
+  return Object.values(dropped).reduce((a, b) => a + b, 0);
 }

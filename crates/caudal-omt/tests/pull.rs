@@ -348,7 +348,8 @@ async fn reload_keeps_unchanged_pulls_and_restarts_changed_ones() {
 async fn unreachable_source_retries_and_stops_promptly() {
     init_logs();
     let registry = Registry::new();
-    // Port 9 (discard) on loopback: refused at once.
+    // Port 9 (discard) on loopback: refused at once (on Windows only after
+    // SYN retries, ~2 s, so shutdown lands mid-attempt and must not wait).
     let handle = start_pulls(registry.clone(), BufferConfig::default(), vec![pull("omt_nobody", 9)]);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let s = status(&handle, "omt_nobody").snapshot();

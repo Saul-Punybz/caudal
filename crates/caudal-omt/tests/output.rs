@@ -14,6 +14,9 @@ use bytes::Bytes;
 use caudal_core::{AudioParams, BufferConfig, Codec, Frame, Registry, TrackId, TrackInfo, VideoParams};
 use caudal_omt::{OutputConfig, OutputHandle, OutputOptions, OutputStats, start_outputs};
 use mp4_atom::{Atom, Avcc};
+use open_media_transport::address::Directory;
+use open_media_transport::discovery::Discovery;
+use open_media_transport::discovery_server::Server;
 use open_media_transport::media::{Media, MediaDecoder, PreferredVideoFormat, VideoFormat};
 use open_media_transport::receiver::{Event, Receiver, ReceiverConfig};
 
@@ -405,6 +408,109 @@ async fn reload_keeps_unchanged_outputs_and_closes_removed_ones() {
     handle.reload(&registry, OutputOptions::default(), vec![output("cam", "Cam 2")]);
     let (port2, _) = port_of(&handle, "Cam 2").await;
     assert!(port2 > 0);
+    handle.shutdown().await;
+    feeder.abort();
+}
+
+/// The new `Arc<OutputStats>` of `name` once its sender is up, other than `old`.
+async fn restarted(handle: &OutputHandle, name: &str, old: &Arc<OutputStats>) -> (u16, Arc<OutputStats>) {
+    wait_for(Duration::from_secs(5), || {
+        let o = handle.outputs().into_iter().find(|o| o.name == name)?;
+        (!Arc::ptr_eq(&o.stats, old)).then_some(())?;
+        Some((o.stats.port()?, o.stats))
+    })
+    .await
+    .expect("restarted sender did not start")
+}
+
+/// A changed announced output (here `encoder_threads`, then the shared
+/// options) restarts under the same name: the new sender may announce only
+/// once the old one has withdrawn it, and must then feed receivers. The
+/// announcement goes through a local discovery server, not mDNS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_restarts_a_changed_announced_output() {
+    init_logs();
+    let server = Server::bind(0).unwrap();
+    let discovery = Arc::new(Discovery::with_server(&format!("omt://127.0.0.1:{}", server.port()), false).unwrap());
+    let directory = Directory::with_shared(discovery.clone()).unwrap();
+    let registry = Registry::new();
+    let feeder = publish(&registry, "cam", Arc::new(synthetic_clip()));
+    let config = |threads| OutputConfig {
+        encoder_threads: threads,
+        discovery: Some(discovery.clone()),
+        bind: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+        ..OutputConfig::new("cam", "Reload Cam")
+    };
+    let pictures =
+        |port| tokio::task::spawn_blocking(move || receive(port, Duration::from_secs(8), |r| r.video.len() >= 10));
+    let handle = start_outputs(registry.clone(), OutputOptions::default(), vec![config(1)]);
+    let (mut port, mut stats) = port_of(&handle, "Reload Cam").await;
+    let full = wait_for(Duration::from_secs(3), || stats.full_name()).await.expect("not announced");
+    assert!(pictures(port).await.unwrap().video.len() >= 10, "no pictures before the reload");
+
+    let ffmpeg = OutputOptions { ffmpeg: Some("ffmpeg".into()), decode_with_ffmpeg: false };
+    for (step, options, threads) in [("encoder_threads", OutputOptions::default(), 2), ("options", ffmpeg, 2)] {
+        // A receiver is being served when the reload comes, as in a studio:
+        // the old worker is busy encoding, so its sender closes late.
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let watching =
+            Receiver::connect(addr, ReceiverConfig { reconnect: false, ..ReceiverConfig::default() }).unwrap();
+        let sent = stats.video_sent.load(Ordering::Relaxed);
+        wait_for(Duration::from_secs(3), || (stats.video_sent.load(Ordering::Relaxed) > sent + 5).then_some(()))
+            .await
+            .expect("not encoding for the receiver");
+        handle.reload(&registry, options, vec![config(threads)]);
+        let old_port = port;
+        let new;
+        (port, new) = restarted(&handle, "Reload Cam", &stats).await;
+        stats = new;
+        drop(watching);
+        // The old sender had closed (its port free again) before the new one
+        // started; a new sender started beside it would take another port.
+        assert_eq!(port, old_port, "{step}: the new sender started before the old one closed");
+        assert_eq!(stats.full_name().as_deref(), Some(full.as_str()), "{step}");
+        let got = pictures(port).await.unwrap();
+        assert!(got.video.len() >= 10, "{step}: only {} pictures after the reload", got.video.len());
+        // The name resolves to the new sender, and stays announced.
+        let announced = wait_for(Duration::from_secs(3), || directory.get(&full).filter(|s| s.port == port)).await;
+        assert!(announced.is_some(), "{step}: {full} not announced on port {port}: {:?}", directory.get(&full));
+    }
+    handle.shutdown().await;
+    feeder.abort();
+}
+
+/// An output whose sender cannot start at first (its name is announced
+/// already) keeps retrying, and once up feeds receivers: the stream and its
+/// tracks, sent to the worker once while it was retrying, are not lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn output_feeds_receivers_after_its_sender_retried() {
+    init_logs();
+    let server = Server::bind(0).unwrap();
+    let discovery = Arc::new(Discovery::with_server(&format!("omt://127.0.0.1:{}", server.port()), false).unwrap());
+    let held = discovery.announce("Held Cam", 1).unwrap();
+    let registry = Registry::new();
+    let feeder = publish(&registry, "cam", Arc::new(synthetic_clip()));
+    let config = OutputConfig {
+        discovery: Some(discovery.clone()),
+        bind: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+        ..OutputConfig::new("cam", "Held Cam")
+    };
+    let handle = start_outputs(registry.clone(), OutputOptions::default(), vec![config]);
+    // The worker gets the stream and its tracks while the sender is refused.
+    let stats = wait_for(Duration::from_secs(3), || {
+        let o = handle.outputs().into_iter().next()?;
+        o.stats.attached.load(Ordering::Relaxed).then_some(o.stats)
+    })
+    .await
+    .expect("stream not attached");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(stats.port(), None, "the sender started under a name announced already");
+    discovery.withdraw(&held).unwrap();
+    let (port, _) = wait_for(Duration::from_secs(8), || Some((stats.port()?, ()))).await.expect("sender never started");
+    let got = tokio::task::spawn_blocking(move || receive(port, Duration::from_secs(8), |r| r.video.len() >= 10))
+        .await
+        .unwrap();
+    assert!(got.video.len() >= 10, "only {} pictures after the sender retried", got.video.len());
     handle.shutdown().await;
     feeder.abort();
 }

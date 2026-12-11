@@ -31,6 +31,9 @@
 //! - **Threads:** decoding and encoding run on one std thread per output,
 //!   which owns the [`Sender`], so the sender is created and dropped (its
 //!   drop joins its threads, up to two seconds) off the tokio runtime.
+//!   An output restarted by a reload waits, on its new thread, for the old
+//!   thread of the same name to end, so the old sender has withdrawn the
+//!   name (announced once at most) and freed its port first.
 
 mod audio;
 mod video;
@@ -297,7 +300,15 @@ struct Inner {
 }
 
 impl Inner {
-    fn spawn(&mut self, registry: &Arc<Registry>, config: OutputConfig) -> Entry {
+    /// Starts an output. Its worker first waits for the threads in `after`
+    /// (stopped outputs of the same name), so the old sender has closed and
+    /// withdrawn the name before the new one announces it.
+    fn spawn(
+        &mut self,
+        registry: &Arc<Registry>,
+        config: OutputConfig,
+        after: Vec<std::thread::JoinHandle<()>>,
+    ) -> Entry {
         let id = self.next_id;
         self.next_id += 1;
         let stats = Arc::new(OutputStats::default());
@@ -311,7 +322,12 @@ impl Inner {
                 book: self.book.clone(),
                 rt: self.rt.clone(),
             };
-            std::thread::Builder::new().name(format!("omt-out:{}", config.name)).spawn(move || w.run(rx))
+            std::thread::Builder::new().name(format!("omt-out:{}", config.name)).spawn(move || {
+                for h in after {
+                    let _ = h.join();
+                }
+                w.run(rx)
+            })
         };
         let worker = match worker {
             Ok(w) => Some(w),
@@ -340,7 +356,7 @@ pub struct OutputHandle {
 pub fn start_outputs(registry: Arc<Registry>, options: OutputOptions, outputs: Vec<OutputConfig>) -> OutputHandle {
     let mut inner =
         Inner { options, entries: Vec::new(), book: Arc::default(), next_id: 0, rt: tokio::runtime::Handle::current() };
-    inner.entries = outputs.into_iter().map(|o| inner.spawn(&registry, o)).collect();
+    inner.entries = outputs.into_iter().map(|o| inner.spawn(&registry, o, Vec::new())).collect();
     OutputHandle { inner: Arc::new(Mutex::new(inner)) }
 }
 
@@ -348,28 +364,37 @@ impl OutputHandle {
     /// Applies a new output list: an output whose config is unchanged (and
     /// options unchanged) keeps running untouched, with its receivers
     /// connected; removed outputs are stopped, changed or new ones
-    /// (re)started. Stopped senders close within about two seconds.
+    /// (re)started. Stopped senders close within about two seconds; a
+    /// restarted output's new sender starts only once the old one of the
+    /// same name has closed (a name can be announced only once).
     pub fn reload(&self, registry: &Arc<Registry>, options: OutputOptions, outputs: Vec<OutputConfig>) {
         let mut inner = self.inner.lock().expect("poisoned");
         let mut remaining = std::mem::take(&mut inner.entries);
+        let mut kept: Vec<Option<Entry>> = Vec::with_capacity(outputs.len());
         if inner.options != options {
             inner.options = options;
-            for e in remaining.drain(..) {
-                e.task.abort();
+            kept.resize_with(outputs.len(), || None);
+        } else {
+            for o in &outputs {
+                kept.push(remaining.iter().position(|e| e.config == *o).map(|pos| remaining.remove(pos)));
             }
+        }
+        // Dropping the task drops the channel; the worker sees that, drops
+        // its sender and exits on its own thread.
+        let mut stopped = Vec::new();
+        for mut gone in remaining {
+            gone.task.abort();
+            stopped.extend(gone.worker.take().map(|w| (gone.config.name.clone(), w)));
         }
         let mut next = Vec::with_capacity(outputs.len());
-        for o in outputs {
-            if let Some(pos) = remaining.iter().position(|e| e.config == o) {
-                next.push(remaining.remove(pos));
-            } else {
-                next.push(inner.spawn(registry, o));
+        for (o, kept) in outputs.into_iter().zip(kept) {
+            match kept {
+                Some(e) => next.push(e),
+                None => {
+                    let after = stopped.extract_if(.., |(name, _)| *name == o.name).map(|(_, w)| w).collect();
+                    next.push(inner.spawn(registry, o, after));
+                }
             }
-        }
-        for gone in remaining {
-            // Dropping the task drops the channel; the worker sees that,
-            // drops its sender and exits on its own thread.
-            gone.task.abort();
         }
         inner.entries = next;
     }
@@ -597,18 +622,26 @@ impl Worker {
     }
 
     /// Creates the sender, retrying while it fails. `None` if the output
-    /// was stopped meanwhile.
-    fn open_sender(&self, rx: &mpsc::Receiver<Item>) -> Option<Sender> {
+    /// was stopped meanwhile. Frames that arrive meanwhile are dropped;
+    /// the stream and its tracks (sent only when they change) are kept in
+    /// `pending`, to be handled once the sender is up.
+    fn open_sender(&self, rx: &mpsc::Receiver<Item>, pending: &mut Vec<Item>) -> Option<Sender> {
         loop {
             match Sender::new(self.sender_config()) {
                 Ok(s) => return Some(s),
                 Err(e) => {
                     tracing::error!(output = %self.config.name, error = %e, "cannot start the OMT sender; retrying");
                     let deadline = Instant::now() + SENDER_RETRY;
-                    // Drain (and drop) frames meanwhile; stop if the output is gone.
+                    // Stop if the output is gone.
                     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
                         match rx.recv_timeout(left) {
-                            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                            Ok(Item::Video(_) | Item::Audio(_)) | Err(RecvTimeoutError::Timeout) => {}
+                            Ok(Item::Detach) => pending.clear(),
+                            Ok(i @ Item::Attach(_)) => *pending = vec![i],
+                            Ok(i @ Item::Tracks { .. }) => {
+                                pending.retain(|p| !matches!(p, Item::Tracks { .. }));
+                                pending.push(i);
+                            }
                             Err(RecvTimeoutError::Disconnected) => return None,
                         }
                     }
@@ -618,7 +651,9 @@ impl Worker {
     }
 
     fn run(self, rx: mpsc::Receiver<Item>) {
-        let Some(sender) = self.open_sender(&rx) else { return };
+        let mut pending = Vec::new();
+        let Some(sender) = self.open_sender(&rx, &mut pending) else { return };
+        let mut pending = pending.into_iter();
         let sender = Arc::new(sender);
         self.stats.port.store(sender.port(), Ordering::Relaxed);
         *self.stats.full_name.lock().expect("poisoned") = sender.full_name().map(str::to_owned);
@@ -636,7 +671,11 @@ impl Worker {
         let mut audio: Option<AudioOut> = None;
         let mut last_poll = Instant::now() - POLL;
         loop {
-            match rx.recv_timeout(POLL) {
+            let item = match pending.next() {
+                Some(i) => Ok(i),
+                None => rx.recv_timeout(POLL),
+            };
+            match item {
                 Ok(Item::Attach(s)) => {
                     (video, audio) = (None, None);
                     if let Some(old) = stream.replace(s) {

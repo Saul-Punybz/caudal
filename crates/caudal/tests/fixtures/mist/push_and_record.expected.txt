@@ -11,7 +11,7 @@ Approximated (imported, read the note before going live):
   config.triggers.PUSH_REWRITE: -> `[auth.rewrite]` url = "http://ops.example.com/hooks/rewrite", publish = true: the answer is read as MistServer's is (plain text stream name, empty denies) or as JSON `{"stream": ...}`; the request is a signed JSON POST, not MistServer's newline-separated text/plain lines: port the handler (docs/IMPORT-MIST.md) (`data.stream`, `data.protocol`, `data.ip`, `data.token`; no full URL or host); a new `whsec_` secret was generated
 
 Not imported (no Caudal equivalent, or a different meaning):
-  config.triggers.STREAM_BUFFER: 1 handler(s): closest is `[health]` (signed alerts on keyframe gaps, low bitrate, lost publisher), which notifies but cannot act on the stream
+  config.triggers.STREAM_BUFFER: 1 handler(s): closest is `[health]` (signed alerts on keyframe gaps, low bitrate, lost publisher; also sent to `[hooks]` as health.alert / health.resolved), which notifies but cannot act on the stream
   account: 1 user(s) (ana) not migrated: MistServer hashes passwords with MD5 (controller.cpp's createAccount), Caudal uses argon2id. Run `caudal hash-password` for each user and fill in the commented `[admin]` block below.
   (none — always noted): a commented-out `[admin]` block is included below: without `[admin]`, Caudal refuses to listen on anything but loopback (see caudal.example.toml)
 

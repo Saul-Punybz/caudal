@@ -67,6 +67,15 @@ on_error = "deny"
 publish = true
 play = false
 
+# From MistServer's notification triggers: signed JSON webhooks, not text
+# lines. Verify signatures with this secret. docs/WEBHOOKS.md
+[hooks]
+secret = "whsec_GENERATED"
+
+[[hooks.endpoint]]
+url = "https://ops.example.com/hooks/end"
+events = ["stream.ended"]
+
 # Admin login: without it, Caudal refuses to listen on anything but loopback.
 # Hash each MistServer user's new password: printf '%s\n' 'pass' | caudal hash-password
 # [admin]

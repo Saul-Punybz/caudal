@@ -138,11 +138,14 @@ async fn run(pull: UdpPull, registry: Arc<Registry>, buffer: BufferConfig) {
             return;
         }
     };
+    let protocol = if target.rtp { "rtp" } else { "udp" };
+    let mut events = registry.link_events(caudal_core::Direction::Pull, protocol, &pull.stream, pull.url.clone());
     let socket = loop {
         match open(target, pull.interface) {
             Ok(s) => break s,
             Err(e) => {
                 tracing::warn!(stream = %pull.stream, url = %pull.url, error = %e, "udp pull: cannot open the socket; retrying");
+                events.fail(format!("cannot open the socket: {e}"));
                 tokio::time::sleep(RETRY).await;
             }
         }
@@ -163,6 +166,7 @@ async fn run(pull: UdpPull, registry: Arc<Registry>, buffer: BufferConfig) {
                         Ok(p) => {
                             tracing::info!(stream = %pull.stream, %from, "udp pull: data arriving; published");
                             ingest = Some(TsIngest::new(p));
+                            events.up();
                         }
                         Err(PublishError::Busy(_)) => continue, // someone else has the name; try on the next datagram
                         Err(PublishError::InvalidName) => {
@@ -181,6 +185,7 @@ async fn run(pull: UdpPull, registry: Arc<Registry>, buffer: BufferConfig) {
             Err(_) => {
                 if ingest.take().is_some() {
                     tracing::info!(stream = %pull.stream, idle = ?IDLE, "udp pull: no data; stream ended");
+                    events.down(None, Some("no data".into()));
                 }
             }
         }

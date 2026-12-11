@@ -64,15 +64,24 @@ enum Outcome {
 }
 
 /// One connection: GET, publish on the first bytes, feed until it stops.
-async fn session(client: &reqwest::Client, pull: &HttpPull, registry: &Arc<Registry>, buffer: BufferConfig) -> Outcome {
+async fn session(
+    client: &reqwest::Client,
+    pull: &HttpPull,
+    registry: &Arc<Registry>,
+    buffer: BufferConfig,
+    events: &mut caudal_core::LinkEvents,
+) -> Outcome {
     let mut resp = match client.get(&pull.url).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             tracing::warn!(stream = %pull.stream, url = %caudal_core::net::redact_url(&pull.url), status = %r.status(), "http pull: not served");
+            events.fail(format!("the source answered {}", r.status()));
             return Outcome::Failed;
         }
         Err(e) => {
-            tracing::warn!(stream = %pull.stream, url = %caudal_core::net::redact_url(&pull.url), error = %e.without_url(), "http pull: connect failed");
+            let e = e.without_url();
+            tracing::warn!(stream = %pull.stream, url = %caudal_core::net::redact_url(&pull.url), error = %e, "http pull: connect failed");
+            events.fail(&e);
             return Outcome::Failed;
         }
     };
@@ -85,9 +94,11 @@ async fn session(client: &reqwest::Client, pull: &HttpPull, registry: &Arc<Regis
                         Ok(p) => {
                             tracing::info!(stream = %pull.stream, url = %caudal_core::net::redact_url(&pull.url), "http pull: data arriving; published");
                             ingest = Some(TsIngest::new(p));
+                            events.up();
                         }
                         Err(PublishError::Busy(_)) => {
                             tracing::warn!(stream = %pull.stream, "http pull: stream already has a publisher; retrying");
+                            events.fail("the stream already has a publisher");
                             return Outcome::Failed;
                         }
                         Err(PublishError::InvalidName) => {
@@ -133,9 +144,12 @@ async fn run(pull: HttpPull, registry: Arc<Registry>, buffer: BufferConfig) {
     };
     tracing::info!(stream = %pull.stream, url = %caudal_core::net::redact_url(&pull.url), "http pull started");
     let mut backoff = BACKOFF_MIN;
+    let shown = caudal_core::net::redact_url(&pull.url);
+    let mut events = registry.link_events(caudal_core::Direction::Pull, "http", &pull.stream, shown);
     loop {
-        match session(&client, &pull, &registry, buffer).await {
+        match session(&client, &pull, &registry, buffer, &mut events).await {
             Outcome::Flowed => {
+                events.down(None, None);
                 tracing::info!(stream = %pull.stream, "http pull: stream ended; reconnecting");
                 backoff = BACKOFF_MIN;
             }

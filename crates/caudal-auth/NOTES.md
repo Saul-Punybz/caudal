@@ -23,6 +23,12 @@
 - Webhooks: 1 initial attempt + up to 3 retries at 1s/5s/25s (4 total attempts max), 5s
   per-request timeout, 5xx/network-error retries, 4xx stops immediately. Signed with
   `standardwebhooks::Webhook::sign` (Standard Webhooks v1).
+- Webhook events come from `caudal_core::events` (one broadcast channel on the `Registry`;
+  with no listener an event is never built). `HookEvent` is `caudal_core::ServerEvent`; the
+  JSON shape lives in `hooks_delivery::event_body` only. An endpoint without `events` gets
+  just `stream.started`/`stream.ended` so receivers set up before the other events existed
+  see no change. Push/pull events go through `caudal_core::LinkEvents`, edge-triggered so a
+  target retrying every few seconds sends one `*.failed` per outage, not one per attempt.
 
 ## Not supported / out of scope
 - P384/RS384/RS512/PS*/ES384 are not accepted even though `jsonwebtoken` supports them —

@@ -452,6 +452,7 @@ fn run(ctx: Ctx) {
         redirects: p.redirects,
     };
     let mut backoff = MIN_BACKOFF;
+    let mut events = ctx.registry.link_events(caudal_core::Direction::Pull, "omt", &p.stream, p.source.clone());
     let rx = loop {
         if ctx.stopped() {
             return;
@@ -462,6 +463,7 @@ fn run(ctx: Ctx) {
             Some(Ok(rx)) => break rx,
             Some(Err(e)) => {
                 tracing::warn!(stream = %p.stream, source = %p.source, error = %e, retry_in = ?backoff, "omt pull failed");
+                events.fail(&e);
                 if !ctx.sleep(backoff) {
                     return;
                 }
@@ -470,7 +472,8 @@ fn run(ctx: Ctx) {
         }
     };
     tracing::info!(stream = %p.stream, source = %p.source, peer = ?rx.peer_addr(), "omt pull: connected");
-    let mut ingest = Ingest::new(&ctx);
+    events.up();
+    let mut ingest = Ingest::new(&ctx, events);
     ingest.receive(&rx);
     // Stream first (ends at once), then the receiver (its drop joins its
     // threads, bounded).
@@ -538,10 +541,12 @@ struct Ingest<'a> {
     last_media: Instant,
     /// A busy stream name was already reported (until the next publish).
     busy_logged: bool,
+    /// `pull.connected` / `pull.disconnected` for `[hooks]`.
+    events: caudal_core::LinkEvents,
 }
 
 impl<'a> Ingest<'a> {
-    fn new(ctx: &'a Ctx) -> Self {
+    fn new(ctx: &'a Ctx, events: caudal_core::LinkEvents) -> Self {
         Ingest {
             ctx,
             decoder: MediaDecoder::new(PreferredVideoFormat::Uyvy),
@@ -551,6 +556,7 @@ impl<'a> Ingest<'a> {
             feed: None,
             last_media: Instant::now(),
             busy_logged: false,
+            events,
         }
     }
 
@@ -596,9 +602,11 @@ impl<'a> Ingest<'a> {
                     },
                     Event::Connected(channel) => {
                         tracing::info!(stream, ?channel, peer = ?rx.peer_addr(), "omt pull: channel connected");
+                        self.events.up();
                     }
                     Event::Closed(channel, reason) => {
                         tracing::warn!(stream, ?channel, ?reason, "omt pull: source disconnected; reconnecting");
+                        self.events.fail(format!("source disconnected: {reason:?}"));
                     }
                     Event::Redirect(to) => {
                         tracing::info!(stream, redirect = ?to, "omt pull: source redirected");

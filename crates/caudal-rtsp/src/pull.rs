@@ -27,14 +27,18 @@ type PullError = Box<dyn std::error::Error + Send + Sync>;
 
 pub(crate) async fn run(pull: RtspPull, registry: Arc<Registry>, buffer: BufferConfig) {
     let mut backoff = MIN_BACKOFF;
+    let shown = caudal_core::net::redact_url(&pull.url);
+    let mut events = registry.link_events(caudal_core::Direction::Pull, "rtsp", &pull.stream, shown);
     loop {
-        match pull_once(&pull, &registry, buffer).await {
+        match pull_once(&pull, &registry, buffer, &mut events).await {
             Ok(()) => {
                 tracing::info!(stream = %pull.stream, "rtsp pull: camera disconnected");
+                events.down(None, None);
                 backoff = MIN_BACKOFF;
             }
             Err(e) => {
                 tracing::warn!(stream = %pull.stream, error = %e, "rtsp pull failed");
+                events.fail(&e);
             }
         }
         tokio::time::sleep(backoff).await;
@@ -136,7 +140,12 @@ fn announce(
     publisher.set_tracks(tracks)
 }
 
-async fn pull_once(pull: &RtspPull, registry: &Arc<Registry>, buffer: BufferConfig) -> Result<(), PullError> {
+async fn pull_once(
+    pull: &RtspPull,
+    registry: &Arc<Registry>,
+    buffer: BufferConfig,
+    events: &mut caudal_core::LinkEvents,
+) -> Result<(), PullError> {
     let (url, creds) = split_credentials(&pull.url)?;
     let redacted = url.as_str().to_owned();
 
@@ -172,6 +181,7 @@ async fn pull_once(pull: &RtspPull, registry: &Arc<Registry>, buffer: BufferConf
     let play_options = PlayOptions::default().initial_timestamp(InitialTimestampPolicy::Permissive);
     let playing = session.play(play_options).await?;
     let mut demuxed = playing.demuxed()?;
+    events.up();
 
     let mut video_track_info: Option<TrackInfo> = None;
     let mut audio_track_info: Option<TrackInfo> = None;

@@ -165,10 +165,18 @@ max_mb = 256  # Maximum buffer size in megabytes, whatever the window says
 # cache_secs = 10
 # idle_secs = 30
 
-# Signed webhooks (standardwebhooks.com) on stream.started / stream.ended.
+# Signed webhooks (standardwebhooks.com) on server events: stream.*, viewer.*,
+# push.*, pull.*, recording.*, config.reloaded, health.*, failover.switched.
+# Without `events` only stream.started / stream.ended are sent. docs/WEBHOOKS.md
 # [hooks]
 # urls = ["https://example.com/caudal-events"]
 # secret = "whsec_..."
+# events = ["stream.*", "push.*", "recording.ended"]   # names, "group.*" or "*"
+# bandwidth_kbps = 8000          # stream.bandwidth over this; unset: never
+# [[hooks.endpoint]]             # more receivers, each with its own events
+# url = "https://stats.example.com/sessions"
+# events = ["viewer.*"]
+# secret = "whsec_..."           # optional; default [hooks] secret
 
 # Recording to disk (and optionally object storage), VOD and clips.
 # Recordings: <dir>/<stream>/<YYYYMMDDTHHMMSSZ>/, played at /vod/<stream>/<id>/index.m3u8.
@@ -492,6 +500,9 @@ max_mb = 256  # Maximum buffer size in megabytes, whatever the window says
 # without multicast. Pull/output lists reload live; the discovery keys need
 # a restart once discovery has started. Pulls decode to 8-bit: a 10-bit
 # source arrives as 8-bit and alpha is dropped (a 10-bit path is future work).
+# Pulls and outputs can also be added from the dashboard (Ingest page, a
+# stream's Outputs tab) or the API (POST /api/v1/pulls, /api/v1/omt/outputs),
+# which write the entries below into this file.
 #
 # OMT has no authentication or encryption: keep it on a trusted LAN/VLAN,
 # never expose TCP 6400-6600 or the discovery server's 6399 to the internet

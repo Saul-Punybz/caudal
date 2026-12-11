@@ -1113,6 +1113,16 @@ pub enum OmtQuality {
 }
 
 impl OmtQuality {
+    /// As the config spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OmtQuality::Default => "default",
+            OmtQuality::Low => "low",
+            OmtQuality::Medium => "medium",
+            OmtQuality::High => "high",
+        }
+    }
+
     pub fn to_omt(self) -> open_media_transport::command::Quality {
         use open_media_transport::command::Quality;
         match self {
@@ -2321,13 +2331,33 @@ impl AccessSection {
     }
 }
 
-/// Signed webhooks (Standard Webhooks) on stream start and end.
+/// Signed webhooks (Standard Webhooks) on server events: stream, viewer,
+/// push, pull, recording, reload, health. `docs/WEBHOOKS.md`.
 #[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct HooksSection {
     pub urls: Vec<String>,
     /// `whsec_...`
     pub secret: Option<String>,
+    /// What `urls` receive: event names, `group.*` or `*`. Empty: only
+    /// `stream.started` / `stream.ended`, as before events were added.
+    pub events: Vec<String>,
+    /// `stream.bandwidth` fires when a stream's incoming bitrate goes over
+    /// this (kbps); unset: never.
+    pub bandwidth_kbps: Option<u64>,
+    /// More receivers, each with its own `events` (and optionally secret).
+    #[serde(rename = "endpoint")]
+    pub endpoints: Vec<HookEndpointSection>,
+}
+
+/// One `[[hooks.endpoint]]`.
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct HookEndpointSection {
+    pub url: String,
+    /// `whsec_...`; unset: `[hooks] secret`.
+    pub secret: Option<String>,
+    pub events: Vec<String>,
 }
 
 /// Hand-written so `{:?}` never prints `secret` or `urls` in full.
@@ -2336,19 +2366,50 @@ impl std::fmt::Debug for HooksSection {
         f.debug_struct("HooksSection")
             .field("urls", &self.urls.iter().map(|u| caudal_core::net::redact_url_host(u)).collect::<Vec<_>>())
             .field("secret", &self.secret.as_ref().map(|_| "****"))
+            .field("events", &self.events)
+            .field("bandwidth_kbps", &self.bandwidth_kbps)
+            .field("endpoints", &self.endpoints)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for HookEndpointSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookEndpointSection")
+            .field("url", &caudal_core::net::redact_url_host(&self.url))
+            .field("secret", &self.secret.as_ref().map(|_| "****"))
+            .field("events", &self.events)
             .finish()
     }
 }
 
 impl HooksSection {
     pub fn to_hooks_config(&self) -> Result<Option<caudal_auth::HooksConfig>, String> {
-        match (self.urls.is_empty(), &self.secret) {
-            (true, _) => Ok(None),
-            (false, Some(secret)) => {
-                Ok(Some(caudal_auth::HooksConfig { urls: self.urls.clone(), secret: secret.clone() }))
-            }
-            (false, None) => Err("[hooks] `urls` need a `secret` (whsec_...) to sign with".into()),
+        let need_secret = |what: &str| format!("[hooks] {what} need a `secret` (whsec_...) to sign with");
+        caudal_auth::validate_event_patterns(&self.events).map_err(|e| format!("[hooks] events: {e}"))?;
+        if self.bandwidth_kbps == Some(0) {
+            return Err("[hooks] bandwidth_kbps must be at least 1".into());
         }
+        let mut cfg = match (self.urls.is_empty(), &self.secret) {
+            (true, _) => caudal_auth::HooksConfig::default(),
+            (false, Some(secret)) => caudal_auth::HooksConfig::new(self.urls.clone(), secret, self.events.clone()),
+            (false, None) => return Err(need_secret("`urls`")),
+        };
+        for (i, e) in self.endpoints.iter().enumerate() {
+            if !(e.url.starts_with("http://") || e.url.starts_with("https://")) {
+                return Err(format!("[[hooks.endpoint]] #{}: `url` must be http(s)", i + 1));
+            }
+            caudal_auth::validate_event_patterns(&e.events)
+                .map_err(|err| format!("[[hooks.endpoint]] #{} events: {err}", i + 1))?;
+            let secret =
+                e.secret.as_ref().or(self.secret.as_ref()).ok_or_else(|| need_secret("`[[hooks.endpoint]]`s"))?;
+            cfg.endpoints.push(caudal_auth::HookEndpoint {
+                url: e.url.clone(),
+                secret: secret.clone(),
+                events: e.events.clone(),
+            });
+        }
+        Ok((!cfg.endpoints.is_empty()).then_some(cfg))
     }
 }
 
@@ -2566,12 +2627,15 @@ impl Config {
     }
 
     /// Streams another ingest already publishes, which an `[[omt.pull]]`
-    /// must not also publish: `(stream, "a [[channel]]")`.
+    /// must not also publish: `(stream, "a [[channel]]")`. Every other pull
+    /// kind is one (one pull per stream, as among the other kinds).
     fn omt_taken_streams(&self) -> Vec<(&str, String)> {
         let mut taken: Vec<(&str, String)> = Vec::new();
         taken.extend(self.channel.iter().map(|c| (c.name.as_str(), "a [[channel]]".to_string())));
         taken.extend(self.failover.iter().map(|f| (f.stream.as_str(), "a [[failover]] stream".to_string())));
-        taken.extend(self.rtsp.pull.iter().map(|p| (p.stream.as_str(), "an [[rtsp.pull]]".to_string())));
+        taken.extend(
+            self.pull_specs().into_iter().map(|(section, stream, ..)| (stream, format!("pulled by {section}"))),
+        );
         taken
     }
 
@@ -3075,6 +3139,8 @@ encoder_threads = 4
         assert!(bad(channel).contains("also a [[channel]]"));
         let rtsp = "[[rtsp.pull]]\nstream = \"cam\"\nurl = \"rtsp://x/y\"\n[[omt.pull]]\nstream = \"cam\"\nurl = \"omt://h:1\"\n";
         assert!(bad(rtsp).contains("[[rtsp.pull]]"));
+        let srt = "[[srt.pull]]\nstream = \"cam\"\nurl = \"srt://h:9000\"\n[[omt.pull]]\nstream = \"cam\"\nurl = \"omt://h:1\"\n";
+        assert!(bad(srt).contains("also pulled by [[srt.pull]]"), "one pull per stream, OMT included");
         let quality = toml::from_str::<Config>(&pull("url = \"omt://h:1\"\nquality = \"ultra\"\n")).unwrap_err();
         assert!(quality.to_string().contains("ultra"), "{quality}");
         let typo = toml::from_str::<Config>(&pull("url = \"omt://h:1\"\nvideo_kbs = 1\n")).unwrap_err();

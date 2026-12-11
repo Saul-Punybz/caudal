@@ -109,11 +109,14 @@ MistServer once (it upgrades the array to `auto_push`) and export again.
 | `PLAY_REWRITE` | `[auth.rewrite]` `play = true` |
 | `RTMP_PUSH_REWRITE` | not imported (rewrites the whole URL; port it to `[auth.rewrite]` by hand) |
 | `STREAM_SOURCE` | not imported (Caudal starts no input on demand) |
-| `STREAM_BUFFER`, `LIVE_BANDWIDTH` | not imported; `[health]` alerts are the closest |
-| `STREAM_END`, `USER_END`, `PUSH_END`, `RECORDING_END`, ... | not imported; `[hooks]` notifies on stream.started / stream.ended |
+| `STREAM_BUFFER` | not imported; `[health]` alerts are the closest |
+| `STREAM_READY`, `STREAM_END`, `PUSH_INPUT_CLOSE`, `LIVE_BANDWIDTH`, `USER_END`, `CONN_CLOSE`, `PUSH_OUT_START`, `PUSH_END`, `RECORDING_END`, `OUTPUT_END`, `INPUT_ABORT` | `[[hooks.endpoint]]`, one per handler URL, with the matching events; `LIVE_BANDWIDTH`'s `params` becomes `[hooks] bandwidth_kbps` ([WEBHOOKS.md](WEBHOOKS.md#mistserver-triggers) has the mapping) |
 | any other | not imported |
 
-Only blocking (`sync`) HTTP handlers are imported. Executable handlers,
+Notification triggers (the `[[hooks.endpoint]]` row) are imported whether
+their handler was blocking or not: Caudal's events never wait for an
+answer, which is reported for a blocking one. For the gate and rewrite
+triggers, only blocking (`sync`) HTTP handlers are imported. Executable handlers,
 non-blocking ones, a second handler on the same trigger, and a handler on
 another URL than the one already imported are reported: each Caudal hook
 has one `url` for publish and play. A handler's `streams` filter is

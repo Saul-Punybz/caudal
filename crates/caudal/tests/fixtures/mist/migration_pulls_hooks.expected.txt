@@ -1,4 +1,4 @@
-6 translated, 11 approximated, 2 not imported
+7 translated, 11 approximated, 1 not imported
 
 Translated:
   config.protocols[connector=TSSRT]: -> `[srt] bind = "0.0.0.0:8889"`
@@ -7,6 +7,7 @@ Translated:
   streams.venue.source: -> `[[srt.pull]]` stream = "venue", url = "srt://203.0.113.7:9000?streamid=play/main&latency=200"
   streams.venue.always_on: Caudal's pulls are always on (they start with the server, not with the first viewer)
   auto_push[stream=studio]: -> `[[push.auto]]` streams = ["studio"], url = "rtmp://a.rtmp.youtube.com/live2/xxxx-xxxx-xxxx-xxxx"
+  config.triggers.STREAM_END: -> `[[hooks.endpoint]]` url = "https://ops.example.com/hooks/end", event `stream.ended`; the request is a signed JSON POST, not MistServer's newline-separated text/plain lines: port the handler (docs/IMPORT-MIST.md)
 
 Approximated (imported, read the note before going live):
   config.protocols[connector=HTTP]: -> `[server] http_bind = "127.0.0.1:8080"`; bound to 127.0.0.1, not MistServer's address: without `[admin]` Caudal refuses to start on a non-loopback address — set up `[admin]` (commented in below), then change this to 0.0.0.0 to match MistServer's original reach
@@ -22,6 +23,5 @@ Approximated (imported, read the note before going live):
   config.triggers.PUSH_REWRITE: -> `[auth.rewrite]` url = "https://auth.example.com/mist/push_rewrite", publish = true: the answer is read as MistServer's is (plain text stream name, empty denies) or as JSON `{"stream": ...}`; the request is a signed JSON POST, not MistServer's newline-separated text/plain lines: port the handler (docs/IMPORT-MIST.md) (`data.stream`, `data.protocol`, `data.ip`, `data.token`; no full URL or host); a new `whsec_` secret was generated
 
 Not imported (no Caudal equivalent, or a different meaning):
-  config.triggers.STREAM_END: 1 handler(s): a notification; Caudal's `[hooks]` notifies only on stream.started / stream.ended (signed webhooks), so configure `[hooks]` by hand if those cover it
   (none — always noted): a commented-out `[admin]` block is included below: without `[admin]`, Caudal refuses to listen on anything but loopback (see caudal.example.toml)
 

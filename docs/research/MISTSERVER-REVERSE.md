@@ -531,7 +531,7 @@ Caudal greps were run over `crates/**/*.rs` on 2026-11-19; rows updated 2026-11-
 | Hot reload | has (SIGHUP + POST) | `C:crates/caudal/src/reload.rs:1-44` |
 | Admin auth | has, stronger (argon2id, OIDC, API tokens) | `C:crates/caudal-admin` |
 | `/ws` live log/stream feed | not verified (UI says WebSocket/SSE in PLAN; not grepped) | — |
-| Triggers (33, blocking) | **partial, small**: 2 non-blocking events, Standard Webhooks signing | `C:crates/caudal-auth/src/lib.rs:152-167`; `hooks_delivery.rs` |
+| Triggers (33, blocking) | partial: 17 non-blocking events (stream, viewer, push, pull, recording, bandwidth, reload, health, failover) with per-endpoint filters, Standard Webhooks signing; `import-mist` maps 11 notification triggers (docs/WEBHOOKS.md). Blocking ones: the auth/rewrite/source hooks below | `C:crates/caudal-core/src/events.rs`; `C:crates/caudal-auth/src/hooks_delivery.rs` |
 | Blocking play/publish auth hook (`USER_NEW`/`STREAM_PUSH`) | has: `[auth.hook]`, cached, single-flight (#29) | `C:crates/caudal-auth/src/gate_hook.rs` |
 | Rewrite hooks (`PUSH_REWRITE`, `PLAY_REWRITE`) | has: `[auth.rewrite]`, cached per viewer, every protocol through `Registry::resolve` (MoQ play refuses a renamed stream) | `C:crates/caudal-auth/src/rewrite_hook.rs`; `docs/REWRITE-HOOK.md` |
 | `STREAM_SOURCE` | missing (no on-demand input start; see `docs/REWRITE-HOOK.md`) | — |

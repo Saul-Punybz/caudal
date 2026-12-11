@@ -336,6 +336,7 @@ async fn session(
     registry: &Arc<Registry>,
     buffer: BufferConfig,
     after_end: bool,
+    events: &mut caudal_core::LinkEvents,
 ) -> Outcome {
     let (media_url, mut media) = match resolve(client, url).await {
         Ok(r) => r,
@@ -395,6 +396,9 @@ async fn session(
                 Ok(()) => {}
                 Err(Some(outcome)) => return if had_sink { Outcome::Flowed } else { outcome },
                 Err(None) => continue,
+            }
+            if !had_sink {
+                events.up();
             }
             splice = false;
             pace.fed(seg.duration);
@@ -544,14 +548,22 @@ async fn run(pull: HlsPull, registry: Arc<Registry>, buffer: BufferConfig) {
     tracing::info!(stream = %pull.stream, url = %caudal_core::net::redact_url(&pull.url), "hls pull started");
     let mut backoff = BACKOFF_MIN;
     let mut after_end = false;
+    let mut events = registry.link_events(
+        caudal_core::Direction::Pull,
+        "hls",
+        &pull.stream,
+        caudal_core::net::redact_url(&pull.url),
+    );
     loop {
-        match session(&client, &pull, &url, &registry, buffer, after_end).await {
+        match session(&client, &pull, &url, &registry, buffer, after_end, &mut events).await {
             Outcome::Flowed => {
+                events.down(None, None);
                 tracing::info!(stream = %pull.stream, "hls pull: stream ended; reconnecting");
                 backoff = BACKOFF_MIN;
                 after_end = false;
             }
             Outcome::Ended => {
+                events.down(None, None);
                 backoff = BACKOFF_MIN;
                 after_end = true;
             }
@@ -559,8 +571,14 @@ async fn run(pull: HlsPull, registry: Arc<Registry>, buffer: BufferConfig) {
                 backoff = (backoff * 2).min(BACKOFF_MAX);
                 after_end = true;
             }
-            Outcome::Failed => backoff = (backoff * 2).min(BACKOFF_MAX),
-            Outcome::Unsupported => backoff = BACKOFF_MAX,
+            Outcome::Failed => {
+                events.fail("no playlist, no segments, or the stream name is busy");
+                backoff = (backoff * 2).min(BACKOFF_MAX);
+            }
+            Outcome::Unsupported => {
+                events.fail("unsupported playlist or segments");
+                backoff = BACKOFF_MAX;
+            }
             Outcome::Fatal => return,
         }
         tokio::time::sleep(backoff).await;

@@ -18,6 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
+use crate::events::{Notifier, ServerEvent};
+
 /// Blocks kept before expired ones are swept.
 const SWEEP_AT: usize = 10_000;
 /// Longest block a kick may ask for.
@@ -92,6 +94,8 @@ pub struct Sessions {
     /// under the `open` lock at the moment a session leaves it, so a
     /// scrape sees each byte either in a live session or here, never both.
     closed_bytes: Mutex<HashMap<&'static str, u64>>,
+    /// `viewer.started` / `viewer.ended` go here.
+    events: Notifier,
 }
 
 /// Per-protocol totals for `/metrics`.
@@ -105,6 +109,10 @@ pub struct ProtocolTotals {
 }
 
 impl Sessions {
+    pub(crate) fn with_events(events: Notifier) -> Self {
+        Self { events, ..Self::default() }
+    }
+
     pub(crate) fn open(self: &Arc<Self>, stream: Arc<str>, protocol: &'static str, ip: Option<IpAddr>) -> Session {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (kick, rx) = watch::channel(false);
@@ -123,6 +131,14 @@ impl Sessions {
             kick,
         });
         self.open.lock().insert(id, entry.clone());
+        if self.events.heard() {
+            self.events.send(ServerEvent::ViewerStarted {
+                session: id,
+                stream: entry.stream.to_string(),
+                protocol,
+                ip,
+            });
+        }
         Session { entry, sessions: self.clone(), kicked: rx }
     }
 
@@ -231,8 +247,20 @@ impl Sessions {
 
     fn close(&self, id: u64) {
         let mut open = self.open.lock();
-        if let Some(e) = open.remove(&id) {
-            *self.closed_bytes.lock().entry(e.protocol).or_insert(0) += e.bytes_out.load(Ordering::Relaxed);
+        let Some(e) = open.remove(&id) else { return };
+        let bytes = e.bytes_out.load(Ordering::Relaxed);
+        *self.closed_bytes.lock().entry(e.protocol).or_insert(0) += bytes;
+        drop(open);
+        if self.events.heard() {
+            self.events.send(ServerEvent::ViewerEnded {
+                session: id,
+                stream: e.stream.to_string(),
+                protocol: e.protocol,
+                ip: e.ip,
+                duration_secs: e.started.elapsed().as_secs(),
+                bytes,
+                kicked: *e.kick.borrow(),
+            });
         }
     }
 }
@@ -397,6 +425,35 @@ mod tests {
         let t = s.protocol_totals();
         assert_eq!(t[0], ProtocolTotals { protocol: "srt", sessions: 0, bytes_out: 1501 });
         assert_eq!(t[1], ProtocolTotals { protocol: "whep", sessions: 0, bytes_out: 7 });
+    }
+
+    #[tokio::test]
+    async fn viewer_events_carry_bytes_and_kicks() {
+        let n = Notifier::default();
+        let mut rx = n.subscribe();
+        let s = Arc::new(Sessions::with_events(n));
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        let a = s.open("cam".into(), "srt", Some(ip));
+        a.add_bytes(1316);
+        let id = a.id();
+        s.kick(id, None);
+        drop(a);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ServerEvent::ViewerStarted { session: id, stream: "cam".into(), protocol: "srt", ip: Some(ip) }
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ServerEvent::ViewerEnded {
+                session: id,
+                stream: "cam".into(),
+                protocol: "srt",
+                ip: Some(ip),
+                duration_secs: 0,
+                bytes: 1316,
+                kicked: true,
+            }
+        );
     }
 
     #[test]

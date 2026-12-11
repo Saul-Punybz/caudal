@@ -8,13 +8,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use caudal_core::{Event, Registry, StartAt, Stream, TrackId, TrackInfo};
+use caudal_core::{Direction, Event, LinkEvents, Registry, StartAt, Stream, TrackId, TrackInfo};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::RestreamTarget;
 use crate::status::TargetStatus;
 use caudal_rtmp::client::RtmpClient;
 use caudal_rtmp::flv;
+use caudal_rtmp::url;
 use caudal_rtmp::url::parse_target_url;
 
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -22,6 +23,8 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) async fn run(target: RestreamTarget, registry: Arc<Registry>, status: Arc<TargetStatus>) {
+    let protocol = if target.url.starts_with("rtmps://") { "rtmps" } else { "rtmp" };
+    let mut events = registry.link_events(Direction::Push, protocol, &target.stream, url::redact_url(&target.url));
     loop {
         status.set_waiting();
         let stream = match registry.get(&target.stream) {
@@ -31,7 +34,7 @@ pub(crate) async fn run(target: RestreamTarget, registry: Arc<Registry>, status:
                 None => return, // the registry is gone: shutting down.
             },
         };
-        run_while_live(&target, &stream, &status).await;
+        run_while_live(&target, &stream, &status, &mut events).await;
     }
 }
 
@@ -58,13 +61,19 @@ async fn wait_for_publish(registry: &Arc<Registry>, name: &str) -> Option<Arc<St
 
 /// Connects and pushes while `stream` stays live, reconnecting with
 /// exponential backoff between attempts.
-async fn run_while_live(target: &RestreamTarget, stream: &Arc<Stream>, status: &Arc<TargetStatus>) {
+async fn run_while_live(
+    target: &RestreamTarget,
+    stream: &Arc<Stream>,
+    status: &Arc<TargetStatus>,
+    events: &mut LinkEvents,
+) {
     let parsed = match parse_target_url(&target.url) {
         Ok(p) => p,
         Err(err) => {
             // A malformed target URL never becomes valid on retry, but we
             // still back off at the cap rather than hot-loop or give up
             // (the config could be fixed and the process not restarted).
+            events.fail(&err);
             status.set_retrying(err);
             tokio::time::sleep(BACKOFF_MAX).await;
             return;
@@ -77,14 +86,21 @@ async fn run_while_live(target: &RestreamTarget, stream: &Arc<Stream>, status: &
         match RtmpClient::connect(&parsed, CONNECT_TIMEOUT).await {
             Ok(mut client) => {
                 status.set_live();
+                events.up();
+                let before = status.bytes_sent();
                 let sent_any = push_frames(&mut client, stream, status).await;
+                let bytes = Some(status.bytes_sent() - before);
                 if stream.is_ended() {
+                    events.down(bytes, None);
                     return;
                 }
+                events
+                    .down(bytes, Some(status.last_error().unwrap_or_else(|| "connection to the target ended".into())));
                 status.set_retrying("connection to the target ended");
                 backoff = if sent_any { BACKOFF_MIN } else { (backoff * 2).min(BACKOFF_MAX) };
             }
             Err(err) => {
+                events.fail(&err);
                 status.set_retrying(err);
                 backoff = (backoff * 2).min(BACKOFF_MAX);
             }

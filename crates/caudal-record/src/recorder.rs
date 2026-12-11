@@ -295,6 +295,11 @@ async fn create(
         return Err(e);
     }
     tracing::info!(stream, %id, "recording started");
+    shared.registry.notify(caudal_core::ServerEvent::RecordingStarted {
+        stream: stream.to_owned(),
+        id,
+        path: dir.display().to_string(),
+    });
     Ok(r)
 }
 
@@ -330,4 +335,13 @@ async fn finish(shared: &Arc<Shared>, mut r: Recording, error: Option<String>) {
         up.enqueue(r.dir.join("meta.json"), r.key("meta.json"));
     }
     tracing::info!(stream = %r.meta.stream, id = %r.meta.id, segments = r.meta.segments, "recording ended");
+    shared.registry.notify(caudal_core::ServerEvent::RecordingEnded {
+        stream: r.meta.stream,
+        id: r.meta.id,
+        path: r.dir.display().to_string(),
+        duration_ms: r.meta.duration_ms,
+        bytes: r.meta.bytes,
+        segments: r.meta.segments,
+        error: r.meta.error,
+    });
 }

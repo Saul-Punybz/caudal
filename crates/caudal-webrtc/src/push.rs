@@ -178,6 +178,7 @@ impl WhipPushHandle {
 /// One push, forever: wait for the stream, push it until it ends, repeat.
 async fn run(push: WhipPush, registry: Arc<Registry>, client: reqwest::Client) {
     let shown = redact_url(&push.url);
+    let mut events = registry.link_events(caudal_core::Direction::Push, "whip", &push.stream, shown.clone());
     loop {
         let stream = match registry.get(&push.stream) {
             Some(s) if !s.is_ended() => s,
@@ -188,9 +189,13 @@ async fn run(push: WhipPush, registry: Arc<Registry>, client: reqwest::Client) {
         };
         let mut backoff = BACKOFF_MIN;
         while !stream.is_ended() {
-            let wait = match session(&push, &shown, &client, &stream).await {
-                Ok(Outcome::Ended) => break,
+            let wait = match session(&push, &shown, &client, &stream, &mut events).await {
+                Ok(Outcome::Ended) => {
+                    events.down(None, None);
+                    break;
+                }
                 Ok(Outcome::Dropped { connected }) => {
+                    events.fail("the peer went away");
                     tracing::info!(stream = %push.stream, url = %shown, "whip push session ended; reconnecting");
                     if connected {
                         backoff = BACKOFF_MIN;
@@ -199,6 +204,7 @@ async fn run(push: WhipPush, registry: Arc<Registry>, client: reqwest::Client) {
                 }
                 Err(e) => {
                     tracing::warn!(stream = %push.stream, url = %shown, error = %e, retry_in = ?backoff, "whip push failed");
+                    events.fail(&e);
                     backoff
                 }
             };
@@ -301,6 +307,7 @@ async fn session(
     shown: &str,
     client: &reqwest::Client,
     stream: &Arc<Stream>,
+    events: &mut caudal_core::LinkEvents,
 ) -> Result<Outcome, String> {
     let endpoint = reqwest::Url::parse(&whip_endpoint(&push.url)?).map_err(|e| e.to_string())?;
 
@@ -399,7 +406,7 @@ async fn session(
     let mut warned = HashSet::new();
     let mut buf = vec![0u8; 2048];
     let outcome = loop {
-        let wake = match drain(&mut rtc, &socket, &mut egress, &mut connected, push, shown).await {
+        let wake = match drain(&mut rtc, &socket, &mut egress, &mut connected, push, shown, events).await {
             Some(t) => t,
             None => break Ok(Outcome::Dropped { connected }),
         };
@@ -456,6 +463,7 @@ async fn drain(
     connected: &mut bool,
     push: &WhipPush,
     shown: &str,
+    events: &mut caudal_core::LinkEvents,
 ) -> Option<Instant> {
     loop {
         if !rtc.is_alive() {
@@ -479,6 +487,7 @@ async fn drain(
                 tracing::info!(stream = %push.stream, url = %shown, "whip push connected");
                 *connected = true;
                 egress.connected();
+                events.up();
             }
             Output::Event(Event::IceConnectionStateChange(IceConnectionState::Disconnected)) => {
                 tracing::debug!(stream = %push.stream, "whip push: ICE disconnected");

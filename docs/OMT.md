@@ -214,27 +214,28 @@ Verified (and how):
 - The VMX decoder under fuzzing: Caudal's `omt_vmx_decode` target, 30 s
   locally (650 k runs, no failure) plus the OMT repo's own target.
 
+- **vMix 30 and OBS 33 (OMT plugin 1.0.0.19) on Windows 11, 1080p60**, both
+  directions, pull by name through mDNS, tally, and a restart of each side:
+  see [the Windows test run](#test-run-on-a-windows-pc-with-vmix) below.
+
 Not verified:
 
-- **vMix, OBS (OMT plugin), a Raspberry Pi or any other real OMT product.**
-  Only libomtnet, on one Mac.
-- 1080p60 end to end (the `bench.yml` OMT scenarios below measure it on
+- A Raspberry Pi or any other real OMT product beyond vMix and OBS on one
+  Windows PC.
+- 1080p60 on Linux (the `bench.yml` OMT scenarios below measure it on
   GitHub's Linux runners; no result yet), and Linux in general beyond CI.
-- Pull by name through mDNS inside Caudal (the protocol crate's own
-  addressing was verified in the OMT repo, not through Caudal).
-- The output end to end (being built on its own branch; this document is
-  updated when it lands).
+- Reloading a changed `[[omt.output]]` (it stalls; see the Windows run).
 - 10-bit and alpha (not supported), and everything in the Security table
   above (not enforced).
 
-## Test run on a Windows PC with vMix (not done yet)
+## Test run on a Windows PC with vMix
 
 CI covers Windows as far as a runner without a GPU can: the `caudal-omt`
 loopback tests and, in the smoke test, `caudal.exe` sending a stream out as
 OMT and pulling it back in (`.github/workflows/windows.yml`). That is our
-sender against our receiver. **vMix on Windows has never been tried**; it
-needs a PC with a graphics card, and this is the run to do there. Write the
-results down in this file, including what failed.
+sender against our receiver. vMix needs a PC with a graphics card; this is
+the run to do there. It was done on 2026-12-10/11; the
+[results](#results-2026-12-1011) follow the steps.
 
 Needs: Windows 10/11 x64 with a GPU, a vMix version with OMT inputs and
 outputs, `caudal.exe` (the `caudal-windows-x86_64` artifact of a Windows
@@ -245,7 +246,9 @@ CI run on `main`), ffmpeg (`docs/WINDOWS.md`), and the firewall rule from
 
 ```toml
 [server]
-http_bind = "0.0.0.0:8080"
+# Loopback: without an [admin] section Caudal refuses to open the UI and
+# management API on all interfaces.
+http_bind = "127.0.0.1:8080"
 
 [transcode]
 ffmpeg = 'C:\ffmpeg\bin\ffmpeg.exe'
@@ -258,6 +261,8 @@ url = "udp://127.0.0.1:5000"
 [[omt.output]]
 stream = "bars"
 name = "Caudal Bars"
+# The automatic thread count drops ~4-10 % of frames at 1080p60 (see results).
+encoder_threads = 8
 ```
 
 ```powershell
@@ -274,7 +279,9 @@ ffmpeg -re -f lavfi -i testsrc2=size=1920x1080:rate=60 -f lavfi -i sine=frequenc
    `curl.exe http://127.0.0.1:8080/api/v1/streams/bars`: `omt.outputs[0]`
    must show `receivers` 1, `frames_sent` growing, `dropped` at 0 and
    `tally` following vMix.
-2. **vMix → Caudal.** Turn on an OMT output in vMix.
+2. **vMix → Caudal.** Turn on an OMT output in vMix (Settings → Outputs /
+   NDI / OMT / SRT, the `OMT` button on the Output 1 row; not the Output 1
+   of Recording Setup).
    `curl.exe http://127.0.0.1:8080/api/v1/omt/sources` must list it. Add
    the pull with the `name` it reports, then apply it without a restart:
 
@@ -309,6 +316,63 @@ what Caudal publishes to `pull.h264` / `pull.aac` (needs Rust on the PC):
 $env:CAUDAL_OMT_SOURCE = "omt://127.0.0.1:<port>"; $env:CAUDAL_OMT_OUT = "<dir>"
 cargo test -p caudal-omt --test pull -- --ignored external
 ```
+
+### Results (2026-12-10/11)
+
+Setup: Windows 11 Pro for Workstations 10.0.26300, AMD Ryzen 9 3900XT (12
+cores / 24 threads), NVIDIA GeForce RTX 3080; vMix 30.0.0.42 x64 (trial);
+OBS Studio 33.0.3 with OMTPlugin 1.0.0.19; ffmpeg 9.1 (Gyan full build);
+`caudal.exe` from the Windows CI artifact of `main` at 28fd640, then the same
+tree built locally with the fix below. Source: the ffmpeg line above,
+1080p60. Every soak below is 10 minutes, counters read every 30 s.
+
+| Run | Result |
+|---|---|
+| 1. Caudal → vMix, 1080p60, `encoder_threads` automatic | **Fail**: 57.3 fps average (min 46.8), 1626 video frames dropped as `video_behind` (~4.5 %), in bursts |
+| 1. Caudal → OBS, same | **Fail**: 53.8 fps average (min 47.2), 3535 dropped (~10.3 %); 121 "OMT output is behind; skipping to the next keyframe" |
+| 1. Caudal → OBS, 1080p30, automatic | ~0.7 % dropped |
+| 1. Caudal → OBS, 1080p60, `encoder_threads = 8` | **Pass**: 60.0 fps, 0 drops, 0 errors |
+| 1. Caudal → vMix, 1080p60, `encoder_threads = 8` | **Pass**: 60.0 fps, 0 drops; tally preview/program followed vMix |
+| 2. vMix → Caudal, 1080p60, at 28fd640 | **Fail**: connected, 60 fps in, 0 drops, tally right, but the published picture was flat grey |
+| 2. vMix → Caudal, 1080p60, with the DefaultDuration fix | **Pass**: 60.0 fps, 0 drops of any reason, 0 reconnects, clean picture at ~6.3 Mbit/s; vMix showed program while `/play/vmix` played |
+| 3. Restart `caudal.exe` | **Pass**: vMix's input and the pull back in under 7 s |
+| 3. Restart vMix | **Pass**: the pull saw the reset, ended the stream after the 5 s grace and republished 4 s after vMix came back |
+
+Found and what was done:
+
+- **Output thread count.** With the automatic `encoder_threads` the output
+  falls behind at 1080p60 and skips to the next keyframe (with `-g 60`, up to
+  a second of picture: the visible stutter). The machine was ~10 % busy;
+  one `caudal.exe` thread sat at ~87 % of a core. With 8 threads the process
+  uses ~1.25 cores and nothing drops. Same failure with vMix and OBS, so it
+  is ours. The automatic count should be raised for 1080p60; until then the
+  example config above sets 8.
+- **Pull published grey (fixed).** The VMX decode was correct: `omt recv
+  --snapshot` decoded vMix cleanly, and a copy of what Caudal writes to
+  ffmpeg's stdin held clean UYVY pictures. The Matroska `V_UNCOMPRESSED`
+  track had no DefaultDuration, so ffmpeg read its rate off the microsecond
+  TimecodeScale as 1 000 000 fps and x264 spread `video_kbps` over a million
+  frames a second: a few bits per picture, grey from vMix, slowly refreshing
+  stripes from Caudal's own output pulled back in. The raw track now
+  carries DefaultDuration from the source's frame rate (`caudal-transcode`
+  `MkvTrack::RawVideo::frame_ns`). The Mac check at 640x360 30 fps did not
+  show it.
+- **Both directions at once**: the output then skips about one keyframe a
+  minute (~1 % of frames; `caudal.exe` ~1.7 cores: the output thread ~68 %,
+  the pull ~26 %; machine 29 %). Not fixed: the output's single main thread
+  has little headroom left; `encoder_threads` does not cover it.
+- **Reloading a changed `[[omt.output]]` stalls it (not fixed).** The new
+  sender starts before the old one is gone ("… is already announced here,
+  on port 6400"), retries after 5 s and starts, but the receiver that
+  reconnects gets 0 frames and OBS no longer lists the source (the old
+  sender's teardown seems to withdraw the shared mDNS name). A restart of
+  `caudal.exe` clears it. Reloading pulls worked.
+- **Ports**: when vMix's OMT output starts first it takes 6400 and Caudal's
+  output moves to 6401 by itself; nothing to configure.
+- vMix's own OMT log repeats an mDNS "unreachable host" socket error every
+  8 s (IPv6 interfaces on this PC). It is in vMix's libomtnet, harmless here.
+- OBS does not always reconnect by itself after `caudal.exe` restarts (once
+  it did, once it kept the last frame until the source was picked again).
 
 ## Benchmarks and soak
 

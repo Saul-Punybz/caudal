@@ -101,6 +101,10 @@ pub struct Demuxer {
     /// MPEG-2 video: the sequence header last announced.
     mpeg2_seq: Option<Vec<u8>>,
     mpeg_audio: Option<MpegAudioState>,
+    /// The source's video PES packets were seen to split access units:
+    /// each frame waits for the next PES (`held_video`).
+    video_unaligned: bool,
+    held_video: Option<HeldVideo>,
 }
 
 impl Default for Demuxer {
@@ -119,6 +123,8 @@ impl Demuxer {
             audio: None,
             mpeg2_seq: None,
             mpeg_audio: None,
+            video_unaligned: false,
+            held_video: None,
         }
     }
 
@@ -180,48 +186,68 @@ impl Demuxer {
         abs - zero
     }
 
+    /// Hands out the video frame held back by a source whose PES packets do
+    /// not follow access units (see `consume_video`): the input ended or
+    /// was spliced.
+    pub fn flush(&mut self, out: &mut Vec<DemuxEvent>) {
+        if let Some(held) = self.held_video.take() {
+            self.video_frame(held, out);
+        }
+    }
+
+    /// One video PES. Most packetizers start each PES with an access unit
+    /// (an AUD first). Some (Apple's mediastreamsegmenter, as in its
+    /// bipbop examples) cut PES packets anywhere: one then begins with the
+    /// tail of the previous access unit, and its PTS/DTS belong to the
+    /// access unit that starts at its AUD (ISO/IEC 13818-1 2.4.3.7). Once
+    /// such a PES is seen, each access unit's bytes are held until the next
+    /// PES, whose bytes before its AUD (whole NALs, or the rest of a NAL
+    /// the PES boundary cut) still belong to it.
     fn consume_video(&mut self, unit: EsUnit, out: &mut Vec<DemuxEvent>) {
         let h265 = matches!(unit.kind, EsKind::H265);
-        let (dts, pts) = self.video_timestamps(&unit);
-
-        let state = self.video.get_or_insert(VideoState { sps: None, pps: None, vps: None, init: None });
-
-        let mut data = Vec::with_capacity(unit.data.len());
-        let mut keyframe = false;
-        for nal in split_annexb(&unit.data) {
-            if nal.is_empty() {
-                continue;
+        // Bytes before this offset finish the previous access unit.
+        let head = match aud_offset(&unit.data, h265) {
+            Some(at) if at > 0 => {
+                if !self.video_unaligned {
+                    tracing::debug!("ts: video PES packets are not aligned with access units; splitting at AUDs");
+                    self.video_unaligned = true;
+                }
+                at
             }
-            if h265 {
-                if nal.len() < 2 {
-                    continue;
-                }
-                let nal_type = (nal[0] >> 1) & 0x3F;
-                match nal_type {
-                    32 => state.vps = Some(nal.to_vec()),
-                    33 => state.sps = Some(nal.to_vec()),
-                    34 => state.pps = Some(nal.to_vec()),
-                    35 => {} // AUD: stripped
-                    16..=21 => {
-                        keyframe = true;
-                        push_avcc_nal(&mut data, nal);
-                    }
-                    _ => push_avcc_nal(&mut data, nal),
-                }
-            } else {
-                let nal_type = nal[0] & 0x1F;
-                match nal_type {
-                    7 => state.sps = Some(nal.to_vec()),
-                    8 => state.pps = Some(nal.to_vec()),
-                    9 => {} // AUD: stripped
-                    5 => {
-                        keyframe = true;
-                        push_avcc_nal(&mut data, nal);
-                    }
-                    _ => push_avcc_nal(&mut data, nal),
-                }
-            }
+            None if self.video_unaligned && self.held_video.is_some() => unit.data.len(),
+            _ => 0,
+        };
+        if head > 0
+            && let Some(held) = self.held_video.as_mut()
+        {
+            held.raw.extend_from_slice(&unit.data[..head]);
         }
+        if head == unit.data.len() && head > 0 {
+            return; // a PES in the middle of an access unit
+        }
+        if let Some(held) = self.held_video.take() {
+            self.video_frame(held, out);
+        }
+        let (dts, pts) = self.video_timestamps(&unit);
+        let mut unit = unit;
+        let raw = if head == 0 { std::mem::take(&mut unit.data) } else { unit.data[head..].to_vec() };
+        let au = HeldVideo { dts, pts, h265, raw };
+        if self.video_unaligned {
+            self.held_video = Some(au);
+        } else {
+            self.video_frame(au, out);
+        }
+    }
+
+    /// One whole access unit (Annex-B) into a frame, and the init record
+    /// if its parameter sets changed it.
+    fn video_frame(&mut self, au: HeldVideo, out: &mut Vec<DemuxEvent>) {
+        let HeldVideo { dts, pts, h265, raw } = au;
+        let state = self.video.get_or_insert(VideoState { sps: None, pps: None, vps: None, init: None });
+        let nals: Vec<&[u8]> = split_annexb(&raw).into_iter().filter(|n| !n.is_empty()).collect();
+        let mut data = Vec::with_capacity(raw.len());
+        let mut keyframe = false;
+        add_video_nals(state, &nals, h265, &mut data, &mut keyframe);
 
         let have_params = if h265 {
             state.sps.is_some() && state.pps.is_some() && state.vps.is_some()
@@ -403,6 +429,75 @@ impl Demuxer {
     }
 }
 
+/// Where the first access unit delimiter (H.264 type 9, H.265 type 35)
+/// starts in Annex-B `data`, counting the zeros of its start code.
+fn aud_offset(data: &[u8], h265: bool) -> Option<usize> {
+    let mut i = 0;
+    while i + 3 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            let nal = data[i + 3];
+            if (h265 && (nal >> 1) & 0x3F == 35) || (!h265 && nal & 0x1F == 9) {
+                let mut at = i;
+                while at > 0 && data[at - 1] == 0 {
+                    at -= 1;
+                }
+                return Some(at);
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Appends an access unit's NALs to `data` as length-prefixed NALs,
+/// keeping parameter sets in `state` and dropping AUDs; an IDR/IRAP slice
+/// makes it a keyframe.
+fn add_video_nals(state: &mut VideoState, nals: &[&[u8]], h265: bool, data: &mut Vec<u8>, keyframe: &mut bool) {
+    for &nal in nals {
+        if h265 {
+            if nal.len() < 2 {
+                continue;
+            }
+            let nal_type = (nal[0] >> 1) & 0x3F;
+            match nal_type {
+                32 => state.vps = Some(nal.to_vec()),
+                33 => state.sps = Some(nal.to_vec()),
+                34 => state.pps = Some(nal.to_vec()),
+                35 => {} // AUD: stripped
+                16..=21 => {
+                    *keyframe = true;
+                    push_avcc_nal(data, nal);
+                }
+                _ => push_avcc_nal(data, nal),
+            }
+        } else {
+            let nal_type = nal[0] & 0x1F;
+            match nal_type {
+                7 => state.sps = Some(nal.to_vec()),
+                8 => state.pps = Some(nal.to_vec()),
+                9 => {} // AUD: stripped
+                5 => {
+                    *keyframe = true;
+                    push_avcc_nal(data, nal);
+                }
+                _ => push_avcc_nal(data, nal),
+            }
+        }
+    }
+}
+
+/// One video access unit as it came (Annex-B), with its rebased
+/// timestamps; held back until the next PES by an unaligned source (see
+/// `Demuxer::consume_video`).
+struct HeldVideo {
+    dts: i64,
+    pts: i64,
+    h265: bool,
+    raw: Vec<u8>,
+}
+
 /// Appends one NAL as a 4-byte-length-prefixed (AVCC) unit.
 fn push_avcc_nal(out: &mut Vec<u8>, nal: &[u8]) {
     out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
@@ -536,5 +631,101 @@ impl AdtsHeader {
             | (u16::from(self.sampling_frequency_index & 0x0F) << 7)
             | (u16::from(self.channel_configuration & 0x0F) << 3);
         n.to_be_bytes().to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AUD: &[u8] = &[0x09, 0xF0];
+    const IDR: &[u8] = &[0x65, 0x88, 0x01];
+    const IDR_TAIL: &[u8] = &[0x65, 0x88, 0x02];
+    const P1: &[u8] = &[0x41, 0x9A, 0x01];
+    const P1_TAIL: &[u8] = &[0x41, 0x9A, 0x02];
+    const P2: &[u8] = &[0x41, 0x9A, 0x03];
+    const P2_TAIL: &[u8] = &[0x41, 0x9A, 0x04];
+
+    fn pes(pts: u64, nals: &[&[u8]]) -> EsUnit {
+        let mut data = Vec::new();
+        for n in nals {
+            data.extend_from_slice(&[0, 0, 1]);
+            data.extend_from_slice(n);
+        }
+        EsUnit { kind: EsKind::H264, pts: Some(pts), dts: Some(pts), data }
+    }
+
+    fn avcc(nals: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for n in nals {
+            push_avcc_nal(&mut out, n);
+        }
+        out
+    }
+
+    fn frames(events: Vec<DemuxEvent>) -> Vec<(i64, bool, Vec<u8>)> {
+        events
+            .into_iter()
+            .filter_map(|e| match e {
+                DemuxEvent::VideoFrame(f) => Some((f.dts, f.keyframe, f.data.to_vec())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Each PES one access unit (what ffmpeg and most encoders write): a
+    /// frame per PES, out at once.
+    #[test]
+    fn aligned_pes_one_frame_each() {
+        let mut d = Demuxer::new();
+        let mut out = Vec::new();
+        d.consume(pes(3000, &[AUD, IDR]), &mut out);
+        assert_eq!(frames(std::mem::take(&mut out)), [(0, true, avcc(&[IDR]))]);
+        d.consume(pes(6000, &[AUD, P1]), &mut out);
+        assert_eq!(frames(std::mem::take(&mut out)), [(3000, false, avcc(&[P1]))]);
+        d.flush(&mut out);
+        assert!(out.is_empty(), "nothing held");
+    }
+
+    /// Apple's mediastreamsegmenter: PES packets cut through access units.
+    /// The slices before an AUD finish the previous frame; the PES's
+    /// timestamps go to the frame starting at the AUD.
+    #[test]
+    fn unaligned_pes_split_at_auds() {
+        let mut d = Demuxer::new();
+        let mut out = Vec::new();
+        d.consume(pes(3000, &[AUD, IDR]), &mut out);
+        assert_eq!(frames(std::mem::take(&mut out)).len(), 1, "not known to be unaligned yet");
+        // Detected here: the IDR already went out without its tail.
+        d.consume(pes(6000, &[IDR_TAIL, AUD, P1]), &mut out);
+        assert!(frames(std::mem::take(&mut out)).is_empty(), "P1 waits for the rest of it");
+        d.consume(pes(9000, &[P1_TAIL, AUD, P2]), &mut out);
+        assert_eq!(frames(std::mem::take(&mut out)), [(3000, false, avcc(&[P1, P1_TAIL]))]);
+        d.consume(pes(12000, &[P2_TAIL]), &mut out);
+        assert!(out.is_empty(), "a PES inside an access unit adds to it");
+        d.flush(&mut out);
+        assert_eq!(frames(out), [(6000, false, avcc(&[P2, P2_TAIL]))], "flush hands out the held frame");
+    }
+
+    /// The PES boundary cuts a NAL (what loses the bottom rows of Apple's
+    /// 1080p frames if dropped): the bytes before the next start code are
+    /// the rest of the held frame's last NAL.
+    #[test]
+    fn unaligned_pes_cut_inside_a_nal() {
+        let mut d = Demuxer::new();
+        let mut out = Vec::new();
+        d.consume(pes(3000, &[AUD, IDR]), &mut out);
+        d.consume(pes(6000, &[IDR_TAIL, AUD, P1]), &mut out);
+        out.clear();
+        // P1 continues: [0x41, 0x9A, 0x01] + [0xEE, 0xEF], then P2's AUD.
+        let mut unit = pes(9000, &[AUD, P2]);
+        unit.data.splice(0..0, [0xEE, 0xEF]);
+        d.consume(unit, &mut out);
+        assert_eq!(frames(std::mem::take(&mut out)), [(3000, false, avcc(&[&[0x41, 0x9A, 0x01, 0xEE, 0xEF]]))]);
+        // A 4-byte start code before the AUD stays out of the held frame.
+        let mut unit = pes(12000, &[AUD, P1]);
+        unit.data.splice(0..0, [0xAB, 0]);
+        d.consume(unit, &mut out);
+        assert_eq!(frames(out), [(6000, false, avcc(&[&[0x41, 0x9A, 0x03, 0xAB]]))]);
     }
 }

@@ -208,6 +208,9 @@ impl TsIngest {
         self.ts.drain(&mut self.units);
         self.ts.flush(&mut self.units);
         self.consume_units();
+        self.events.clear();
+        self.demuxer.flush(&mut self.events);
+        self.push_events();
         self.rebase.pending = true;
     }
 
@@ -216,38 +219,45 @@ impl TsIngest {
         for unit in units.drain(..) {
             self.events.clear();
             self.demuxer.consume(unit, &mut self.events);
-            for event in self.events.drain(..) {
-                match event {
-                    DemuxEvent::VideoInit(info) => {
-                        self.rebase.timescale(&info);
-                        self.shared.update_video(info);
+            self.push_events();
+        }
+        self.units = units;
+    }
+
+    /// Publishes what the demuxer produced (`self.events`).
+    fn push_events(&mut self) {
+        let mut events = std::mem::take(&mut self.events);
+        for event in events.drain(..) {
+            match event {
+                DemuxEvent::VideoInit(info) => {
+                    self.rebase.timescale(&info);
+                    self.shared.update_video(info);
+                }
+                DemuxEvent::AudioInit(info) => {
+                    self.rebase.timescale(&info);
+                    self.shared.update_audio(info);
+                }
+                DemuxEvent::VideoFrame(mut frame) | DemuxEvent::AudioFrame(mut frame) => {
+                    self.rebase.apply(&mut frame);
+                    if let Err(err) = self.shared.publisher.push(frame) {
+                        tracing::trace!(%err, "dropped frame");
                     }
-                    DemuxEvent::AudioInit(info) => {
-                        self.rebase.timescale(&info);
-                        self.shared.update_audio(info);
-                    }
-                    DemuxEvent::VideoFrame(mut frame) | DemuxEvent::AudioFrame(mut frame) => {
-                        self.rebase.apply(&mut frame);
-                        if let Err(err) = self.shared.publisher.push(frame) {
-                            tracing::trace!(%err, "dropped frame");
-                        }
-                    }
-                    DemuxEvent::Cue(mut cue) => {
-                        cue.at_us += self.rebase.offset_us;
-                        tracing::debug!(
-                            stream = %self.shared.publisher.stream().name(),
-                            at_us = cue.at_us,
-                            kind = cue.kind.as_str(),
-                            "scte-35 cue in"
-                        );
-                        if let Err(err) = self.shared.publisher.push_cue(cue) {
-                            tracing::trace!(%err, "dropped cue");
-                        }
+                }
+                DemuxEvent::Cue(mut cue) => {
+                    cue.at_us += self.rebase.offset_us;
+                    tracing::debug!(
+                        stream = %self.shared.publisher.stream().name(),
+                        at_us = cue.at_us,
+                        kind = cue.kind.as_str(),
+                        "scte-35 cue in"
+                    );
+                    if let Err(err) = self.shared.publisher.push_cue(cue) {
+                        tracing::trace!(%err, "dropped cue");
                     }
                 }
             }
         }
-        self.units = units;
+        self.events = events;
     }
 }
 

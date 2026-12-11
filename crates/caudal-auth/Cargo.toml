@@ -32,7 +32,6 @@ tokio = { workspace = true, features = ["full", "test-util"] }
 serde_json.workspace = true
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto", "use_pem"] }
 standardwebhooks = "1"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
 rsa = { version = "0.9", features = ["pkcs5"] }
 rand = "0.8"
 base64 = "0.22"

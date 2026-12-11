@@ -51,9 +51,8 @@ fn rsa_key_and_jwk(kid: &str) -> (EncodingKey, Jwk) {
 /// The minimal (v1, no public-key attribute) RFC 8410 PKCS8 DER for an
 /// Ed25519 private key: a fixed 16-byte header around the 32-byte seed.
 /// `jsonwebtoken`'s `Jwk::from_encoding_key` specifically expects this
-/// 48-byte shape (see its comment on the Ed branch); `ed25519-dalek`'s own
-/// `EncodePrivateKey` impl instead emits the v2 form with the public key
-/// attached, which it rejects.
+/// 48-byte shape (see its comment on the Ed branch) and derives the public
+/// key itself, so any 32 random bytes make a valid key.
 fn ed25519_pkcs8_der(seed: &[u8; 32]) -> Vec<u8> {
     const HEADER: [u8; 16] =
         [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
@@ -63,9 +62,8 @@ fn ed25519_pkcs8_der(seed: &[u8; 32]) -> Vec<u8> {
 }
 
 fn ed_key_and_jwk(kid: &str) -> (EncodingKey, Jwk) {
-    let mut rng = rand::thread_rng();
-    let signing_key = ed25519_dalek::SigningKey::generate(&mut rng);
-    let der = ed25519_pkcs8_der(&signing_key.to_bytes());
+    let seed: [u8; 32] = rand::random();
+    let der = ed25519_pkcs8_der(&seed);
     let encoding_key = EncodingKey::from_ed_der(&der);
     let mut jwk = Jwk::from_encoding_key(&encoding_key, Algorithm::EdDSA).unwrap();
     jwk.common.key_id = Some(kid.to_string());

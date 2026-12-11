@@ -16,6 +16,12 @@ import { formatCount, formatSeconds, summarizeTrack } from '../format';
 type Tab = 'outputs' | 'tracks' | 'viewers' | 'health';
 type PlaybackMode = 'hls' | 'webrtc' | 'moq';
 
+const MODE_LABEL: Record<PlaybackMode, string> = { hls: 'LL-HLS', webrtc: 'WebRTC', moq: 'MoQ' };
+
+/** How long the previous player stays on screen while the newly selected
+ * one connects. Past this the new one is shown whatever state it is in. */
+const SWITCH_TIMEOUT_MS = 8000;
+
 export function StreamDetail() {
   const { name = '' } = useParams<{ name: string }>();
   const [searchParams] = useSearchParams();
@@ -27,6 +33,11 @@ export function StreamDetail() {
   const moqSupported = typeof window !== 'undefined' && 'WebTransport' in window;
   const [tab, setTab] = useState<Tab>('outputs');
   const [mode, setMode] = useState<PlaybackMode>('hls');
+  // The mode whose player is on screen. Trails `mode` while the newly
+  // selected player connects; the old one keeps playing until then.
+  const [shown, setShown] = useState<PlaybackMode>('hls');
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
   const [latency, setLatency] = useState<number | null>(null);
   const [authError, setAuthError] = useState<AuthErrorKind | null>(null);
   const [token, setToken] = useState<string | undefined>(() => searchParams.get('token') ?? undefined);
@@ -61,9 +72,25 @@ export function StreamDetail() {
     setBitrate(null);
     setTab('outputs');
     setMode('hls');
+    setShown('hls');
     setAuthError(null);
     setLatency(null);
   }, [name]);
+
+  // Hand the screen over once the incoming player has painted a frame
+  // (`onFirstFrame` below) or after SWITCH_TIMEOUT_MS, whichever is first,
+  // so a mode that cannot connect shows its own error instead of the old
+  // picture. A MoQ choice with no relay to connect to shows its notice at once.
+  const moqReady = !!moq;
+  useEffect(() => {
+    if (shown === mode) return;
+    if (mode === 'moq' && !moqReady) {
+      setShown(mode);
+      return;
+    }
+    const timer = setTimeout(() => setShown(mode), SWITCH_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [mode, shown, moqReady]);
 
   if (!stream && error) {
     return (
@@ -94,6 +121,59 @@ export function StreamDetail() {
   // without transcoding (see STATUS.md "Batch 4"), so the stream is
   // video-only over WebRTC. Said plainly rather than silently dropping audio.
   const aacOnly = stream.tracks.some((t) => t.kind === 'audio' && t.codec.toLowerCase().includes('aac'));
+
+  // Only the selected player reports latency and auth errors; the outgoing
+  // one is on its way out and must not overwrite the new mode's readout.
+  const noop = () => {};
+  function renderPlayer(m: PlaybackMode, active: boolean) {
+    const onFirstFrame = () => {
+      if (modeRef.current === m) setShown(m);
+    };
+    const onLatency = active ? setLatency : noop;
+    const onAuth = active ? setAuthError : noop;
+    if (m === 'hls') {
+      return (
+        <Player
+          streamName={name}
+          token={token}
+          onLatency={onLatency}
+          onAuthError={onAuth}
+          onFirstFrame={onFirstFrame}
+        />
+      );
+    }
+    if (m === 'webrtc') {
+      return (
+        <WebRtcPlayer
+          url={whepUrl}
+          token={token}
+          onLatencyMs={onLatency}
+          onAuthError={onAuth}
+          onFirstFrame={onFirstFrame}
+        />
+      );
+    }
+    if (moq) {
+      return (
+        <MoqPlayer
+          relayUrl={moq.url}
+          broadcastName={name}
+          fingerprint={moq.fingerprint}
+          token={token}
+          onLatencyMs={onLatency}
+          onFirstFrame={onFirstFrame}
+        />
+      );
+    }
+    return (
+      <div
+        role="status"
+        className="flex aspect-video w-full items-center justify-center rounded-lg bg-surface-container-high text-sm text-on-surface-variant"
+      >
+        {moqError ? "Media over QUIC isn't available on this server yet." : 'Loading MoQ endpoint…'}
+      </div>
+    );
+  }
 
   return (
     <main className="flex min-w-0 flex-grow flex-col gap-4 p-6">
@@ -141,24 +221,33 @@ export function StreamDetail() {
                 setAuthError(null);
               }}
             />
-          ) : mode === 'hls' ? (
-            <Player streamName={stream.name} token={token} onLatency={setLatency} onAuthError={setAuthError} />
-          ) : mode === 'webrtc' ? (
-            <WebRtcPlayer url={whepUrl} token={token} onLatencyMs={setLatency} onAuthError={setAuthError} />
-          ) : moq ? (
-            <MoqPlayer
-              relayUrl={moq.url}
-              broadcastName={stream.name}
-              fingerprint={moq.fingerprint}
-              token={token}
-              onLatencyMs={setLatency}
-            />
           ) : (
-            <div
-              role="status"
-              className="flex aspect-video w-full items-center justify-center rounded-lg bg-surface-container-high text-sm text-on-surface-variant"
-            >
-              {moqError ? "Media over QUIC isn't available on this server yet." : 'Loading MoQ endpoint…'}
+            // The player being switched to mounts on top of the one on
+            // screen, invisible, and the old one is only torn down once the
+            // new one has painted a frame (or gave up): no black gap, and a
+            // mode that never connects leaves its own error on screen.
+            <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-[#0b0d1b]">
+              {(shown !== mode ? [shown, mode] : [mode]).map((m) => {
+                const active = m === mode;
+                const hidden = active && shown !== mode;
+                return (
+                  <div
+                    key={m}
+                    aria-hidden={hidden || undefined}
+                    className={`absolute inset-0 ${hidden ? 'pointer-events-none opacity-0' : ''}`}
+                  >
+                    {renderPlayer(m, active)}
+                  </div>
+                );
+              })}
+              {shown !== mode && (
+                <div
+                  aria-live="polite"
+                  className="pointer-events-none absolute left-3 top-3 rounded-full bg-black/60 px-3 py-1 text-xs text-white"
+                >
+                  Switching to {MODE_LABEL[mode]}…
+                </div>
+              )}
             </div>
           )}
 
@@ -356,10 +445,10 @@ function ModeSwitch({
       aria-label="Playback protocol"
       className="inline-flex h-10 overflow-hidden rounded-full border border-outline"
     >
-      <SegButton label="LL-HLS" selected={mode === 'hls'} onSelect={() => onChange('hls')} />
-      <SegButton label="WebRTC" selected={mode === 'webrtc'} onSelect={() => onChange('webrtc')} />
+      <SegButton label={MODE_LABEL.hls} selected={mode === 'hls'} onSelect={() => onChange('hls')} />
+      <SegButton label={MODE_LABEL.webrtc} selected={mode === 'webrtc'} onSelect={() => onChange('webrtc')} />
       <SegButton
-        label="MoQ"
+        label={MODE_LABEL.moq}
         selected={mode === 'moq'}
         onSelect={() => onChange('moq')}
         disabled={moqDisabled}

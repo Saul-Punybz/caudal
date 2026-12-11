@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { WebRtcError, measureJitterBufferMs, startWhep, startWhip } from './webrtc';
+import { WebRtcError, measureJitterBufferMs, startWhep, startWhip, videoFramesDecoded } from './webrtc';
 
 // The test environment is plain Node (see vitest.config.ts) — no jsdom, and
 // jsdom itself doesn't implement WebRTC anyway. `webrtc.ts` only needs a
@@ -195,6 +195,33 @@ describe('startWhep', () => {
     expect(pc.closed).toBe(true);
   });
 
+  it('closes the peer connection when the offer is refused (no leak per retry)', async () => {
+    const pc = fakePc();
+    const fetchImpl = vi.fn().mockResolvedValue({ status: 404, headers: jsonHeaders('') } as unknown as Response);
+
+    await expect(
+      startWhep({ url: 'https://caudal.example/whep/demo', pcFactory: () => pc as unknown as RTCPeerConnection, fetchImpl }),
+    ).rejects.toThrow(/404/);
+    expect(pc.closed).toBe(true);
+  });
+
+  it('stop() closes the peer connection even when the DELETE never settles', async () => {
+    const pc = fakePc();
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(okResponse('v=0\r\n', '/whep/demo/sess-1'))
+      .mockReturnValueOnce(new Promise<Response>(() => {}));
+
+    const session = await startWhep({
+      url: 'https://caudal.example/whep/demo',
+      pcFactory: () => pc as unknown as RTCPeerConnection,
+      fetchImpl,
+    });
+    void session.stop();
+
+    expect(pc.closed).toBe(true);
+  });
+
   it('does not send an Authorization header when no token is given', async () => {
     const pc = fakePc();
     const fetchImpl = vi.fn().mockResolvedValue(okResponse('v=0\r\n', '/whep/demo/sess-1'));
@@ -373,5 +400,19 @@ describe('measureJitterBufferMs', () => {
     });
     const ms = await measureJitterBufferMs(pc as unknown as RTCPeerConnection);
     expect(ms).toBeCloseTo(2, 5); // the video row's 0.4/200*1000, not audio's 10
+  });
+});
+
+describe('videoFramesDecoded', () => {
+  it('reads framesDecoded from the video inbound-rtp row only', async () => {
+    const pc = fakePc();
+    pc.statsReport.set('inbound-rtp-video', { type: 'inbound-rtp', kind: 'video', framesDecoded: 250 });
+    pc.statsReport.set('inbound-rtp-audio', { type: 'inbound-rtp', kind: 'audio' });
+    expect(await videoFramesDecoded(pc as unknown as RTCPeerConnection)).toBe(250);
+  });
+
+  it('is null before any video stats exist', async () => {
+    const pc = fakePc();
+    expect(await videoFramesDecoded(pc as unknown as RTCPeerConnection)).toBeNull();
   });
 });

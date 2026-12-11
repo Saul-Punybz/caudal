@@ -99,12 +99,27 @@ async function negotiate({ pc, url, token, iceGatheringTimeoutMs, fetchImpl }: N
   return new URL(location, url).toString();
 }
 
-async function stopSession(pc: RTCPeerConnection, sessionUrl: string, fetchImpl: FetchLike): Promise<void> {
+/** `negotiate`, closing the peer connection when it fails: the caller only
+ * gets a session (and its `stop`) on success, so a refused or failed offer
+ * (404 while a stream is offline, 401/403) would otherwise leak a live
+ * `RTCPeerConnection` on every retry. */
+async function negotiateOrClose(opts: NegotiateOptions): Promise<string> {
   try {
-    await fetchImpl(sessionUrl, { method: 'DELETE' });
-  } finally {
-    pc.close();
+    return await negotiate(opts);
+  } catch (err) {
+    opts.pc.close();
+    throw err;
   }
+}
+
+/** Sends the DELETE first (so the server still has the session to delete,
+ * instead of answering 404 because the closed peer already ended it), then
+ * closes the local peer at once: a DELETE that hangs (server gone, slow
+ * proxy) must not keep the peer connection open. */
+async function stopSession(pc: RTCPeerConnection, sessionUrl: string, fetchImpl: FetchLike): Promise<void> {
+  const deleted = fetchImpl(sessionUrl, { method: 'DELETE' });
+  pc.close();
+  await deleted;
 }
 
 export interface WhepOptions {
@@ -132,7 +147,7 @@ export async function startWhep(opts: WhepOptions): Promise<WhepSession> {
   pc.addTransceiver('video', { direction: 'recvonly' });
   pc.addTransceiver('audio', { direction: 'recvonly' });
 
-  const sessionUrl = await negotiate({
+  const sessionUrl = await negotiateOrClose({
     pc,
     url: opts.url,
     token: opts.token,
@@ -187,7 +202,7 @@ export async function startWhip(opts: WhipOptions): Promise<WebRtcSession> {
     pc.addTransceiver(audioTrack, { direction: 'sendonly' });
   }
 
-  const sessionUrl = await negotiate({
+  const sessionUrl = await negotiateOrClose({
     pc,
     url: opts.url,
     token: opts.token,
@@ -196,6 +211,21 @@ export async function startWhip(opts: WhipOptions): Promise<WebRtcSession> {
   });
 
   return { pc, sessionUrl, stop: () => stopSession(pc, sessionUrl, fetchImpl) };
+}
+
+/** Total video frames decoded by a WHEP session (inbound-rtp
+ * `framesDecoded`), or null before any video stats exist. A frozen picture
+ * shows here and not in `<video>.currentTime`, which keeps advancing on a
+ * `MediaStream` whether frames arrive or not. */
+export async function videoFramesDecoded(pc: RTCPeerConnection): Promise<number | null> {
+  const stats = await pc.getStats();
+  let frames: number | null = null;
+  stats.forEach((report: RTCStats & { kind?: string; framesDecoded?: number }) => {
+    if (report.type === 'inbound-rtp' && report.kind === 'video' && typeof report.framesDecoded === 'number') {
+      frames = (frames ?? 0) + report.framesDecoded;
+    }
+  });
+  return frames;
 }
 
 /** Playout delay estimate for a WHEP session, from `getStats()`'s

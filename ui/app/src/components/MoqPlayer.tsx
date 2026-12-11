@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type MoqWatchElement from '@moq/watch/element';
 import { buildMoqUrl, hexFingerprintToBytes, withTimeout } from '../moq';
+import { MOQ_LATENCY_STEPS, nextMoqLatencyStep } from '../playback';
+
+/** A gap between painted frames longer than this counts as a stall (a
+ * 25 fps picture paints every 40 ms). */
+const STALL_MS = 400;
 
 interface Props {
   /** The relay's own base URL, from `GET /moq/fingerprint`'s `url` field. */
@@ -14,6 +19,8 @@ interface Props {
   /** Called with the player's own jitter-buffer readout (`<moq-watch>.jitter`,
    * milliseconds), or null while unknown. */
   onLatencyMs: (ms: number | null) => void;
+  /** Called once, when the first frame is painted on the canvas. */
+  onFirstFrame?: () => void;
 }
 
 type BroadcastStatus = 'offline' | 'loading' | 'live';
@@ -33,18 +40,24 @@ function step(msg: string) {
  * `<moq-watch>` renders to a nested `<canvas>` (there is no `MediaStream` or
  * `<video>` involved — WebCodecs decodes straight to frames). Lazily
  * imported, like hls.js, so the Overview bundle never pays for it. */
-export function MoqPlayer({ relayUrl, broadcastName, fingerprint, token, onLatencyMs }: Props) {
+export function MoqPlayer({ relayUrl, broadcastName, fingerprint, token, onLatencyMs, onFirstFrame }: Props) {
   const mountRef = useRef<HTMLDivElement>(null);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [status, setStatus] = useState<BroadcastStatus>('loading');
   // Bumped by the Retry button to run setup again from scratch.
   const [attempt, setAttempt] = useState(0);
+  // Latest callbacks, read through a ref: a caller passing a new function
+  // (an inline arrow) must not tear down and reconnect the session.
+  const cb = useRef({ onLatencyMs, onFirstFrame });
+  cb.current = { onLatencyMs, onFirstFrame };
 
   useEffect(() => {
     let cancelled = false;
     let el: MoqWatchElement | null = null;
     let statsTimer: ReturnType<typeof setInterval> | undefined;
     let unsubscribeStatus: (() => void) | undefined;
+    let unsubscribeFrame: (() => void) | undefined;
+    const onLatencyMs = (ms: number | null) => cb.current.onLatencyMs(ms);
     setPlaybackError(null);
     setStatus('loading');
     onLatencyMs(null);
@@ -105,6 +118,32 @@ export function MoqPlayer({ relayUrl, broadcastName, fingerprint, token, onLaten
         step(`broadcast status ${s}`);
         if (!cancelled) setStatus(s);
       });
+      let painted = false;
+      // Adaptive jitter buffer (see nextMoqLatencyStep): picture stalls
+      // longer than STALL_MS move the latency target one step up.
+      let lastFrameAt = 0;
+      let latencyStep = 0;
+      const stalls: number[] = [];
+      unsubscribeFrame = watch.renderer.out.frame.subscribe((f) => {
+        if (!f || cancelled) return;
+        const now = performance.now();
+        if (painted && now - lastFrameAt > STALL_MS) {
+          stalls.push(now);
+          const next = nextMoqLatencyStep(latencyStep, stalls, now);
+          if (next !== latencyStep) {
+            latencyStep = next;
+            stalls.length = 0;
+            const target = MOQ_LATENCY_STEPS[next];
+            step(`source is bursty; jitter buffer -> ${target}`);
+            watch.setAttribute('latency', String(target));
+          }
+        }
+        lastFrameAt = now;
+        if (painted) return;
+        painted = true;
+        step('first frame painted');
+        cb.current.onFirstFrame?.();
+      });
 
       // Setting `url` last is what starts the connection attempt (via
       // connectedCallback once appended below), so every option above is
@@ -130,12 +169,13 @@ export function MoqPlayer({ relayUrl, broadcastName, fingerprint, token, onLaten
       cancelled = true;
       if (statsTimer) clearInterval(statsTimer);
       unsubscribeStatus?.();
+      unsubscribeFrame?.();
       // Removing it from the DOM fires disconnectedCallback, which disables
       // the connection the same way unmounting a <video> stops playback.
       if (el?.parentNode) el.parentNode.removeChild(el);
       onLatencyMs(null);
     };
-  }, [relayUrl, broadcastName, fingerprint, token, onLatencyMs, attempt]);
+  }, [relayUrl, broadcastName, fingerprint, token, attempt]);
 
   return (
     <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-[#0b0d1b]">

@@ -32,6 +32,33 @@ async fn serve(dir: PathBuf) -> SocketAddr {
     addr
 }
 
+/// Like [`serve`], honouring `Range: bytes=<first>-<last>` with `206
+/// Partial Content`, as CDNs do; every `Range` asked for is recorded.
+async fn serve_ranges(dir: PathBuf) -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    use axum::http::{HeaderMap, header};
+    use axum::response::{IntoResponse, Response};
+    type St = (Arc<PathBuf>, Arc<std::sync::Mutex<Vec<String>>>);
+    async fn file(State((dir, seen)): State<St>, UrlPath(path): UrlPath<String>, h: HeaderMap) -> Response {
+        if path.split('/').any(|p| p == "..") {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let Ok(body) = tokio::fs::read(dir.join(path)).await else { return StatusCode::NOT_FOUND.into_response() };
+        let Some(range) = h.get(header::RANGE).and_then(|v| v.to_str().ok()) else { return body.into_response() };
+        seen.lock().unwrap().push(range.to_owned());
+        let (a, b) = range.strip_prefix("bytes=").and_then(|r| r.split_once('-')).unwrap();
+        let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
+        let b = b.min(body.len() - 1);
+        let content_range = format!("bytes {a}-{b}/{}", body.len());
+        (StatusCode::PARTIAL_CONTENT, [(header::CONTENT_RANGE, content_range)], body[a..=b].to_vec()).into_response()
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let app = axum::Router::new().route("/{*path}", axum::routing::get(file)).with_state((Arc::new(dir), seen.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, seen)
+}
+
 /// ffmpeg writing HLS (MPEG-TS segments, or fMP4 ones with `fmp4`);
 /// killed on drop.
 struct Encoder(Child);
@@ -43,6 +70,9 @@ impl Encoder {
 
     fn start_as(playlist: &Path, codecs: &[&str], size_rate: &str, live: bool, secs: u32, fmp4: bool) -> Self {
         let mut cmd = Command::new("ffmpeg");
+        // Next to the playlist: on Windows, ffmpeg writes a finished fMP4
+        // HLS's init.mp4 into its working directory.
+        cmd.current_dir(playlist.parent().unwrap());
         cmd.args(["-hide_banner", "-loglevel", "error"]);
         if live {
             cmd.arg("-re");
@@ -240,9 +270,10 @@ async fn endlist_with_a_discontinuity() {
     .await;
     assert!(collected.is_ok(), "the stream ended after EXT-X-ENDLIST");
     assert!(stream.is_ended());
-    // 6 s of 1 s segments, fed at most two target durations ahead: the
-    // last one goes in no sooner than 3 s after the first.
-    assert!(started.elapsed() >= Duration::from_millis(2900), "paced, not dumped at once: {:?}", started.elapsed());
+    // 6 s of 1 s segments, fed at most two target durations ahead (the
+    // last one no sooner than 3 s after the first); the stream ends once
+    // they have played out, 6 s after the first.
+    assert!(started.elapsed() >= Duration::from_millis(5900), "paced, not dumped at once: {:?}", started.elapsed());
     assert!(video_dts.len() > 100, "both encodes' video (150 frames): {}", video_dts.len());
     assert!(video_dts.windows(2).all(|w| w[1] > w[0]), "one monotonic timeline across the discontinuity");
     let span = (video_dts.last().unwrap() - video_dts[0]) as f64 / 90_000.0;
@@ -293,6 +324,92 @@ async fn ffmpeg_fmp4_live_h264_aac() {
     assert!(dts.windows(2).all(|w| w[1] > w[0]), "monotonic across segments");
     let span = (dts.last().unwrap() - dts[0]) as f64 / f64::from(video.timescale);
     assert!((span - (dts.len() - 1) as f64 / 25.0).abs() < 0.05, "25 fps on the track's own timescale: {span} s");
+}
+
+/// ffmpeg's `-hls_flags single_file`: one file per rendition, every
+/// segment (and the fMP4 init segment) an `EXT-X-BYTERANGE` of it, as in
+/// Apple's examples. TS and fMP4 from a server that honours `Range`, fMP4
+/// again from one that ignores it (200 and the whole file): each publishes
+/// H.264 + AAC, plays the 3 s to the end, and ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_file_byte_ranges() {
+    if !have("ffmpeg") {
+        eprintln!("SKIP: ffmpeg not installed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (name, fmp4) in [("ts", false), ("fmp4", true)] {
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
+            .args(H264)
+            .args(["-t", "3", "-f", "hls", "-hls_time", "1", "-hls_list_size", "0", "-hls_flags", "single_file"])
+            .args(if fmp4 { &["-hls_segment_type", "fmp4"][..] } else { &[][..] })
+            .arg(dir.path().join(format!("{name}.m3u8")))
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg wrote {name}.m3u8");
+        let text = std::fs::read_to_string(dir.path().join(format!("{name}.m3u8"))).unwrap();
+        assert!(text.contains("#EXT-X-BYTERANGE:"), "{text}");
+        assert_eq!(fmp4, text.contains("BYTERANGE=\""), "fMP4: the init segment is a range too: {text}");
+    }
+    let (ranged, seen) = serve_ranges(dir.path().to_owned()).await;
+    let plain = serve(dir.path().to_owned()).await;
+    let registry = Registry::new();
+    let mut published = registry.subscribe_publishes();
+    let pulls = [("ts", ranged, "ts"), ("fmp4", ranged, "fmp4"), ("fmp4-200", plain, "fmp4")];
+    let _pulls = start_pulls(
+        registry.clone(),
+        BufferConfig::default(),
+        pulls
+            .iter()
+            .map(|(stream, addr, file)| HlsPull { stream: (*stream).into(), url: format!("http://{addr}/{file}.m3u8") })
+            .collect(),
+    );
+    let mut watched = Vec::new();
+    for _ in 0..pulls.len() {
+        let stream = tokio::time::timeout(Duration::from_secs(20), published.recv()).await.expect("published").unwrap();
+        let viewer = stream.subscribe(StartAt::Oldest);
+        watched.push(tokio::spawn(async move {
+            let mut viewer = viewer;
+            let mut per_track = std::collections::HashMap::new();
+            let ended = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match viewer.recv().await {
+                        Event::Frame(f) => *per_track.entry(f.track).or_insert(0usize) += 1,
+                        Event::End => break,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .is_ok();
+            let video = stream
+                .tracks()
+                .iter()
+                .find(|t| t.kind() == TrackKind::Video)
+                .map_or(0, |t| per_track.get(&t.id).copied().unwrap_or(0));
+            let mut announced = codecs(&stream);
+            announced.sort_by_key(|c| format!("{c:?}"));
+            (stream.name().to_owned(), announced, video, ended)
+        }));
+    }
+    let mut names = Vec::new();
+    for w in watched {
+        let (name, announced, video, ended) = w.await.unwrap();
+        assert!(ended, "{name}: ended after EXT-X-ENDLIST");
+        assert_eq!(announced, [Codec::Aac, Codec::H264], "{name}");
+        // TS announces its tracks once both have been seen (ffmpeg's first
+        // audio PES comes about a second in); frames before that are not
+        // kept. fMP4's come with the init segment.
+        let min = if name == "ts" { 45 } else { 70 };
+        assert!(video >= min, "{name}: 3 s of 25 fps video: {video}");
+        names.push(name);
+    }
+    names.sort();
+    assert_eq!(names, ["fmp4", "fmp4-200", "ts"]);
+    let seen = seen.lock().unwrap();
+    assert!(seen.len() >= 7, "three TS + one init + three fMP4 ranges asked with Range: {seen:?}");
 }
 
 /// A finished fMP4 HLS with H.265 (`hvc1`) + Opus: both announced, played

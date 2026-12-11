@@ -144,7 +144,23 @@ url = "https://cdn.example/live/master.m3u8"   # a master or a media playlist
   nothing was new, RFC 8216 §6.3.4). Each segment is fetched once, in
   media-sequence order.
 - MPEG-TS segments are demuxed with the same code as SRT, UDP and HTTP-TS
-  (H.264, H.265, AAC, MPEG-2, MP2/MP3, SCTE-35).
+  (H.264, H.265, AAC, MPEG-2, MP2/MP3, SCTE-35). Packetizers that cut
+  video PES packets through access units (Apple's mediastreamsegmenter,
+  as in its bipbop examples) are handled: frames are split at the AUDs.
+- Byte ranges: `EXT-X-BYTERANGE` segments and an `EXT-X-MAP` with a
+  `BYTERANGE` (one file per rendition, as Apple's examples and ffmpeg's
+  `-hls_flags single_file` write) are fetched with HTTP `Range` requests
+  and must come back as `206 Partial Content` from the right offset. A
+  range without `@offset` follows the previous segment's range of the
+  same file (RFC 8216 §4.3.2.2); the first segment's follows the init
+  segment's range; an `EXT-X-MAP` range without one starts after the
+  previous segment's, else at 0. A server that ignores `Range` (`200` and
+  the whole file) still works: the file is read up to the end of the range
+  and the range cut out, which costs a download from the start of the
+  file each time.
+- Each request (playlist, segment, init) has 10 s to connect and 30 s in
+  all; a segment that takes longer is skipped with "timed out" in the log
+  line (with the cause after it).
 - fMP4/CMAF segments (`EXT-X-MAP` + `.m4s`, what Caudal's own LL-HLS,
   Apple's LL-HLS examples and most modern packagers write) are read with
   `caudal_cmaf::demux`: the init segment announces the tracks (H.264,
@@ -172,10 +188,19 @@ url = "https://cdn.example/live/master.m3u8"   # a master or a media playlist
   leaves no empty stream. It ends after three target durations (at least
   4 s) without a new segment; the pull then retries with backoff (1 s,
   doubling to 30 s, back to 1 s once segments flowed).
-- `EXT-X-ENDLIST`: the playlist is played to its end at its own pace (at
-  most two target durations ahead of real time, so a finished playlist is
-  not dumped at once), then the stream ends. Caudal keeps checking the
-  playlist and resumes only if it goes live again; it is not replayed.
+- Pacing, and `EXT-X-ENDLIST` (VOD): segments go in at real time,
+  counted by their `EXTINF` durations from the first one, at most two
+  target durations ahead (enough to download the next segment before
+  viewers run out). So a finished playlist is played out, not dumped: the
+  first segments go in at once (Mux's `x36xhzz`, target duration 11: three
+  10 s segments, about 30 s of video in the first seconds), then one
+  segment per segment duration. The stream ends when the last segment has
+  played out (not when it was fetched), and is not replayed or looped:
+  Caudal keeps checking the playlist and resumes only if it goes live
+  again. To loop a file, use a `[[channel]]`. The source's bitrate is
+  what it is: Mux's 1080p variant says `BANDWIDTH=6221600` and averages
+  6.3 Mbit/s over its 64 segments, but single 10 s segments run up to
+  10.8 Mbit/s.
 - Encrypted segments (`EXT-X-KEY` with a method), packed-audio segments
   (`.aac` with ID3), fMP4 segments without an `EXT-X-MAP`, and an init
   segment with no track Caudal reads are refused with a log line, retried
@@ -263,11 +288,26 @@ last one left. See [ON-DEMAND.md](ON-DEMAND.md).
   + Opus (both announced, played to the end). Unit tests cover the box
   parsing (tfhd/trex defaults, a missing `tfdt`, 2-byte NAL lengths,
   truncated boxes).
-- Not tested: a real CDN, HTTPS, LL-HLS parts and blocking reload (not
-  used: whole segments only), an fMP4 init change from a real source
-  (only the playlist side is unit-tested), AV1 in fMP4, a master playlist
-  with alternate audio renditions (`EXT-X-MEDIA`, not used: the variant's
-  own audio is what is pulled).
+- HLS byte ranges: ffmpeg's `-hls_flags single_file` (TS, and fMP4 with
+  the init segment a range too) from a test server that honours `Range`,
+  and fMP4 from one that ignores it: H.264 + AAC, played to the end. Unit
+  tests cover the parsing (explicit and implicit offsets, the init
+  range, refusals) and the requests (the `Range` header, 206 from the
+  wrong offset or short, 200 cut down, a stalled body reported as timed
+  out).
+- Public HTTPS sources (2026-12): Apple's `bipbop_16x9_variant.m3u8` (TS,
+  byte ranges into one `main.ts`, 1080p gear5 picked, PES packets not
+  aligned with frames), Apple's `img_bipbop_adv_example_fmp4/master.m3u8`
+  (fMP4, `EXT-X-MAP` and segments as ranges of one `main.mp4`) and Mux's
+  `x36xhzz.m3u8` (1080p VOD): each published H.264 (+ AAC for the TS
+  ones) at real-time pace, and frames played back over RTMP and
+  `/ts/{name}.ts` decode to the right picture.
+- Not tested: LL-HLS parts and blocking reload (not used: whole segments
+  only), an fMP4 init change from a real source (only the playlist side
+  is unit-tested), AV1 in fMP4, a master playlist with alternate audio
+  renditions (`EXT-X-MEDIA`, not used: the variant's own audio is what is
+  pulled, so Apple's fMP4 example, whose audio is only in its `EXT-X-MEDIA`
+  renditions, publishes video alone).
 - Caudal to Caudal: a pull of another registry's `/ts/{name}.ts` publishes
   H.264 + AAC (`crates/caudal-hls/tests/http_ts.rs`).
 - RTMP: ffmpeg as the RTMP server (`-f flv -listen 1 rtmp://127.0.0.1:PORT/live/cam1`),

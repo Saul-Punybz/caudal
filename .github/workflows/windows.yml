@@ -200,3 +200,20 @@ jobs:
           name: caudal-windows-x86_64
           path: target/release/caudal.exe
           if-no-files-found: error
+      - name: Build the installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y | Out-Null
+          }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          & $iscc /Q "/DAppVersion=$version" "/DCaudalExe=$PWD\target\release\caudal.exe" deploy\windows\caudal.iss
+          if ($LASTEXITCODE -ne 0) { throw "iscc failed: $LASTEXITCODE" }
+          Get-ChildItem target\installer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: caudal-windows-installer
+          path: target/installer/Caudal-Setup-*.exe
+          if-no-files-found: error

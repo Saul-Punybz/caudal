@@ -31,6 +31,38 @@ rungs cut on the same frames) and one AAC encode per rung.
   the feeder drops frames up to the next source keyframe instead of growing
   memory or stalling the source.
 
+- **Reading rungs:** each rung's packets are fed to its demuxer on the
+  first rung's PIDs (`0x100`/`0x101`, `pipe::rung_pid`). The PMT lists every
+  rung and `TsDemux` keeps only the first video and audio PID it lists, so
+  rungs past the first were silently never published (found 11 Dec 2026:
+  a 720p+480p ladder published only `+720p`).
+
+## Hardware encoding (`[transcode] hw`, `src/hw.rs`)
+
+`Hw::{None, Auto, Nvenc, Qsv, Amf, Vaapi, VideoToolbox}`. A source's task
+resolves it once (`hw::resolve`, cached per ffmpeg + value, run on the
+blocking pool): a 5-frame `testsrc2` 320x240 encode through the same filter
+and encoder options; `auto` tries `Hw::candidates()` in order; nothing
+working → libx264 with one `warn`. Per backend: encoder options
+(`encoder_args`, always `-bf 0` and forced keyframes as IDR), the pixel
+format the encoder takes (`nv12` for hardware), input options (VA-API
+device; for NVENC `-hwaccel cuda -hwaccel_output_format cuda`) and the scale
+filter. NVENC keeps the whole picture path on the GPU: `hwupload` (a no-op
+for GPU frames, an upload for what NVDEC could not decode, e.g. 4:2:2),
+`bwdif_cuda` for MPEG-2, `scale_cuda=-2:<h>:format=nv12`. The keyframe
+cadence (`-g`, `-keyint_min`, `-force_key_frames expr:...` every 2 s) and
+`-copyts -fps_mode passthrough` are shared with x264, so rungs stay aligned.
+A session that dies within `HEALTHY_RUN` steps down: GPU pipeline → CPU
+decode/scale + hardware encode → libx264.
+
+Measured on the Windows PC (Ryzen 9 3900XT, RTX 3080, ffmpeg 9.1), 1080p60
+H.264 in, 3 rungs (1080/720/480), ffmpeg alone at real time (`-re`): x264
+3.95 cores; NVENC with CPU decode and swscale 1.56; NVENC with
+NVDEC + `scale_cuda` 0.19. Through Caudal (720p + 480p; 1080p is skipped
+on a 1080p source): ffmpeg 1.54 cores (x264) → 0.15 (NVENC), GPU ~14 %,
+NVENC ~28 %, NVDEC ~27 %; keyframes at the same pts on both rungs, every
+2 s, IDR.
+
 The process handling, the TS reader, the rendition publisher, the clock
 shift and the Matroska writer are public in `src/pipe.rs`
 (`caudal_transcode::pipe`), shared with `caudal-omt`'s raw-frame feed.

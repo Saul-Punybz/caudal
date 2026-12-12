@@ -14,7 +14,9 @@
 //!   CABAC, B-frames) decodes in process with `rusty_h264`, reordered to
 //!   display order; other H.264 (High 10, 4:2:2, 4:4:4) goes through an
 //!   ffmpeg subprocess (`-f h264` in, raw I420 out) when
-//!   [`OutputOptions::ffmpeg`] is set. The I420 picture is VMX-encoded by
+//!   [`OutputOptions::ffmpeg`] is set. [`OutputConfig::decode`] can send
+//!   any H.264 through ffmpeg instead, on threads or a hardware decoder;
+//!   `Auto` does so above 1080p30 ([`VideoDecode`]). The I420 picture is VMX-encoded by
 //!   [`Sender::send_video`]. Other codecs, or H.264 neither path can
 //!   decode, are logged once and the output carries audio only.
 //! - **Receivers:** nothing is decoded or encoded while no receiver is
@@ -28,9 +30,15 @@
 //!   [`OutputOptions::decode_with_ffmpeg`] sends everything through ffmpeg. Audio is decoded only
 //!   while the sender has connections. Timestamps count samples from the
 //!   first packet's pts, re-anchoring when the source jumps.
-//! - **Threads:** decoding and encoding run on one std thread per output,
-//!   which owns the [`Sender`], so the sender is created and dropped (its
-//!   drop joins its threads, up to two seconds) off the tokio runtime.
+//! - **Threads:** decoding runs on one std thread per output, which owns
+//!   the [`Sender`], so the sender is created and dropped (its drop joins
+//!   its threads, up to two seconds) off the tokio runtime. Decoded
+//!   pictures are VMX-encoded and sent on a second thread (the ffmpeg
+//!   decoder's reader, or one of its own for `rusty_h264`), the encode
+//!   itself split over [`OutputConfig::encoder_threads`].
+//!   An output restarted by a reload waits, on its new thread, for the old
+//!   thread of the same name to end, so the old sender has withdrawn the
+//!   name (announced once at most) and freed its port first.
 
 mod audio;
 mod video;
@@ -76,7 +84,8 @@ pub struct OutputConfig {
     /// `quality` (or at the cap when `quality` is `Default`), never above
     /// the cap. (The OMT library cannot clamp suggestions yet.)
     pub max_quality: Option<Quality>,
-    /// VMX encoder threads (0 is taken as 1).
+    /// VMX encoder threads; 0 picks from the machine's hardware threads
+    /// (`auto_encoder_threads`).
     pub encoder_threads: usize,
     /// Announce the source (DNS-SD, or through `discovery`). Receivers can
     /// always connect by `omt://host:port`.
@@ -88,7 +97,35 @@ pub struct OutputConfig {
     /// Most receiver connections at once. `None`: the OMT library's
     /// default (`SenderConfig::new`, 128).
     pub max_connections: Option<usize>,
+    /// How H.264 is decoded (`[[omt.output]] decode`).
+    pub decode: VideoDecode,
 }
+
+/// Where an output decodes H.264 before VMX-encoding it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoDecode {
+    /// `Cpu` up to [`AUTO_HW_ABOVE`] pixels per second (1080p30), `Hw`
+    /// above, where `rusty_h264` (one thread) runs out of headroom.
+    #[default]
+    Auto,
+    /// In process with `rusty_h264` (one thread, lowest latency); ffmpeg
+    /// only for the profiles it cannot decode.
+    Cpu,
+    /// ffmpeg in software, on up to [`FFMPEG_DECODE_THREADS`] threads (each
+    /// extra thread adds a frame of latency).
+    Ffmpeg,
+    /// ffmpeg with the first hardware decoder that opens (`cuda`, then
+    /// `d3d11va` on Windows; `cuda`, `vaapi` on Linux; `videotoolbox`),
+    /// `Ffmpeg` if none does.
+    Hw,
+}
+
+/// Above this many pixels per second `VideoDecode::Auto` decodes with
+/// `Hw` (1920x1080 at 30 fps; a 1080p60 picture rate takes `rusty_h264`
+/// to ~80 % of a core).
+pub const AUTO_HW_ABOVE: u64 = 1920 * 1080 * 30;
+/// Threads of a software ffmpeg decode.
+pub const FFMPEG_DECODE_THREADS: usize = 4;
 
 impl OutputConfig {
     /// The quality the sender is configured with: `quality`, capped by
@@ -115,6 +152,7 @@ impl OutputConfig {
             discovery: None,
             bind: None,
             max_connections: None,
+            decode: VideoDecode::Auto,
         }
     }
 }
@@ -129,6 +167,7 @@ impl PartialEq for OutputConfig {
             && self.announce == other.announce
             && self.bind == other.bind
             && self.max_connections == other.max_connections
+            && self.decode == other.decode
             && match (&self.discovery, &other.discovery) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -148,6 +187,7 @@ impl fmt::Debug for OutputConfig {
             .field("announce", &self.announce)
             .field("bind", &self.bind)
             .field("max_connections", &self.max_connections)
+            .field("decode", &self.decode)
             .field("shared_discovery", &self.discovery.is_some())
             .finish()
     }
@@ -297,7 +337,15 @@ struct Inner {
 }
 
 impl Inner {
-    fn spawn(&mut self, registry: &Arc<Registry>, config: OutputConfig) -> Entry {
+    /// Starts an output. Its worker first waits for the threads in `after`
+    /// (stopped outputs of the same name), so the old sender has closed and
+    /// withdrawn the name before the new one announces it.
+    fn spawn(
+        &mut self,
+        registry: &Arc<Registry>,
+        config: OutputConfig,
+        after: Vec<std::thread::JoinHandle<()>>,
+    ) -> Entry {
         let id = self.next_id;
         self.next_id += 1;
         let stats = Arc::new(OutputStats::default());
@@ -311,7 +359,12 @@ impl Inner {
                 book: self.book.clone(),
                 rt: self.rt.clone(),
             };
-            std::thread::Builder::new().name(format!("omt-out:{}", config.name)).spawn(move || w.run(rx))
+            std::thread::Builder::new().name(format!("omt-out:{}", config.name)).spawn(move || {
+                for h in after {
+                    let _ = h.join();
+                }
+                w.run(rx)
+            })
         };
         let worker = match worker {
             Ok(w) => Some(w),
@@ -340,7 +393,7 @@ pub struct OutputHandle {
 pub fn start_outputs(registry: Arc<Registry>, options: OutputOptions, outputs: Vec<OutputConfig>) -> OutputHandle {
     let mut inner =
         Inner { options, entries: Vec::new(), book: Arc::default(), next_id: 0, rt: tokio::runtime::Handle::current() };
-    inner.entries = outputs.into_iter().map(|o| inner.spawn(&registry, o)).collect();
+    inner.entries = outputs.into_iter().map(|o| inner.spawn(&registry, o, Vec::new())).collect();
     OutputHandle { inner: Arc::new(Mutex::new(inner)) }
 }
 
@@ -348,28 +401,37 @@ impl OutputHandle {
     /// Applies a new output list: an output whose config is unchanged (and
     /// options unchanged) keeps running untouched, with its receivers
     /// connected; removed outputs are stopped, changed or new ones
-    /// (re)started. Stopped senders close within about two seconds.
+    /// (re)started. Stopped senders close within about two seconds; a
+    /// restarted output's new sender starts only once the old one of the
+    /// same name has closed (a name can be announced only once).
     pub fn reload(&self, registry: &Arc<Registry>, options: OutputOptions, outputs: Vec<OutputConfig>) {
         let mut inner = self.inner.lock().expect("poisoned");
         let mut remaining = std::mem::take(&mut inner.entries);
+        let mut kept: Vec<Option<Entry>> = Vec::with_capacity(outputs.len());
         if inner.options != options {
             inner.options = options;
-            for e in remaining.drain(..) {
-                e.task.abort();
+            kept.resize_with(outputs.len(), || None);
+        } else {
+            for o in &outputs {
+                kept.push(remaining.iter().position(|e| e.config == *o).map(|pos| remaining.remove(pos)));
             }
+        }
+        // Dropping the task drops the channel; the worker sees that, drops
+        // its sender and exits on its own thread.
+        let mut stopped = Vec::new();
+        for mut gone in remaining {
+            gone.task.abort();
+            stopped.extend(gone.worker.take().map(|w| (gone.config.name.clone(), w)));
         }
         let mut next = Vec::with_capacity(outputs.len());
-        for o in outputs {
-            if let Some(pos) = remaining.iter().position(|e| e.config == o) {
-                next.push(remaining.remove(pos));
-            } else {
-                next.push(inner.spawn(registry, o));
+        for (o, kept) in outputs.into_iter().zip(kept) {
+            match kept {
+                Some(e) => next.push(e),
+                None => {
+                    let after = stopped.extract_if(.., |(name, _)| *name == o.name).map(|(_, w)| w).collect();
+                    next.push(inner.spawn(registry, o, after));
+                }
             }
-        }
-        for gone in remaining {
-            // Dropping the task drops the channel; the worker sees that,
-            // drops its sender and exits on its own thread.
-            gone.task.abort();
         }
         inner.entries = next;
     }
@@ -543,6 +605,7 @@ pub(crate) struct Ctx {
     pub rt: tokio::runtime::Handle,
     /// The output's name, for logs.
     pub name: String,
+    pub decode: VideoDecode,
 }
 
 impl Ctx {
@@ -591,24 +654,35 @@ impl Worker {
             }),
             announce: c.announce,
             discovery: c.discovery.clone(),
-            encoder_threads: c.encoder_threads.max(1),
+            encoder_threads: match c.encoder_threads {
+                0 => auto_encoder_threads(std::thread::available_parallelism().map_or(1, |n| n.get())),
+                n => n,
+            },
             ..base
         }
     }
 
     /// Creates the sender, retrying while it fails. `None` if the output
-    /// was stopped meanwhile.
-    fn open_sender(&self, rx: &mpsc::Receiver<Item>) -> Option<Sender> {
+    /// was stopped meanwhile. Frames that arrive meanwhile are dropped;
+    /// the stream and its tracks (sent only when they change) are kept in
+    /// `pending`, to be handled once the sender is up.
+    fn open_sender(&self, rx: &mpsc::Receiver<Item>, pending: &mut Vec<Item>) -> Option<Sender> {
         loop {
             match Sender::new(self.sender_config()) {
                 Ok(s) => return Some(s),
                 Err(e) => {
                     tracing::error!(output = %self.config.name, error = %e, "cannot start the OMT sender; retrying");
                     let deadline = Instant::now() + SENDER_RETRY;
-                    // Drain (and drop) frames meanwhile; stop if the output is gone.
+                    // Stop if the output is gone.
                     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
                         match rx.recv_timeout(left) {
-                            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                            Ok(Item::Video(_) | Item::Audio(_)) | Err(RecvTimeoutError::Timeout) => {}
+                            Ok(Item::Detach) => pending.clear(),
+                            Ok(i @ Item::Attach(_)) => *pending = vec![i],
+                            Ok(i @ Item::Tracks { .. }) => {
+                                pending.retain(|p| !matches!(p, Item::Tracks { .. }));
+                                pending.push(i);
+                            }
                             Err(RecvTimeoutError::Disconnected) => return None,
                         }
                     }
@@ -618,7 +692,18 @@ impl Worker {
     }
 
     fn run(self, rx: mpsc::Receiver<Item>) {
-        let Some(sender) = self.open_sender(&rx) else { return };
+        // Probe the hardware decoder now (once per ffmpeg, cached), not on
+        // this thread when the first receiver arrives: the ~1 s probe would
+        // stall the output and drop frames then.
+        if let (Some(ff), VideoDecode::Auto | VideoDecode::Hw) = (&self.options.ffmpeg, self.config.decode) {
+            let ff = ff.clone();
+            let _ = std::thread::Builder::new().name("omt-hw-probe".into()).spawn(move || {
+                caudal_transcode::hw::hwaccel(&ff);
+            });
+        }
+        let mut pending = Vec::new();
+        let Some(sender) = self.open_sender(&rx, &mut pending) else { return };
+        let mut pending = pending.into_iter();
         let sender = Arc::new(sender);
         self.stats.port.store(sender.port(), Ordering::Relaxed);
         *self.stats.full_name.lock().expect("poisoned") = sender.full_name().map(str::to_owned);
@@ -630,13 +715,18 @@ impl Worker {
             options: self.options.clone(),
             rt: self.rt.clone(),
             name: self.config.name.clone(),
+            decode: self.config.decode,
         };
         let mut stream: Option<Arc<Stream>> = None;
         let mut video: Option<VideoOut> = None;
         let mut audio: Option<AudioOut> = None;
         let mut last_poll = Instant::now() - POLL;
         loop {
-            match rx.recv_timeout(POLL) {
+            let item = match pending.next() {
+                Some(i) => Ok(i),
+                None => rx.recv_timeout(POLL),
+            };
+            match item {
                 Ok(Item::Attach(s)) => {
                     (video, audio) = (None, None);
                     if let Some(old) = stream.replace(s) {
@@ -698,6 +788,24 @@ impl Worker {
     }
 }
 
+/// The most VMX encoder threads `encoder_threads = 0` picks.
+const MAX_AUTO_ENCODER_THREADS: usize = 8;
+
+/// The VMX encoder threads `encoder_threads = 0` resolves to on a machine
+/// with `cores` hardware threads: half of them, 1 to 8.
+///
+/// libomtnet picks from the frame size (2 at 1080p, doubled above 60 fps),
+/// but its libvmx is SIMD C++; vmx-codec at 1080p took ~8 ms a picture on
+/// one thread, ~5 on two, ~4 on four and ~3.3 on eight (Ryzen 9 3900XT), on
+/// top of decoding the H.264. The sender fixes its count when it starts,
+/// before the stream's frame size is known, so the count is sized for the
+/// largest pictures (2160p60 wants about 8) rather than the current ones;
+/// on smaller ones the spare threads cost only their start (vmx-codec starts
+/// them per picture).
+fn auto_encoder_threads(cores: usize) -> usize {
+    (cores / 2).clamp(1, MAX_AUTO_ENCODER_THREADS)
+}
+
 /// `fps` as the rational OMT headers carry: NTSC rates as `n/1001`,
 /// others in thousandths, reduced.
 pub(crate) fn frame_rate(fps: f64) -> (i32, i32) {
@@ -735,6 +843,33 @@ mod tests {
         assert_eq!(frame_rate(12.5), (25, 2));
         assert_eq!(frame_rate(f64::NAN), (30, 1));
         assert_eq!(frame_rate(0.0), (30, 1));
+    }
+
+    #[test]
+    fn automatic_encoder_threads() {
+        assert_eq!(auto_encoder_threads(0), 1);
+        assert_eq!(auto_encoder_threads(1), 1);
+        assert_eq!(auto_encoder_threads(2), 1);
+        assert_eq!(auto_encoder_threads(4), 2);
+        assert_eq!(auto_encoder_threads(8), 4);
+        // The live 1080p60 run's machine (12 cores, 24 threads).
+        assert_eq!(auto_encoder_threads(24), 8);
+        assert_eq!(auto_encoder_threads(128), MAX_AUTO_ENCODER_THREADS);
+    }
+
+    #[test]
+    fn encoder_threads_reach_the_sender() {
+        let worker = |encoder_threads| Worker {
+            id: 0,
+            config: OutputConfig { encoder_threads, ..OutputConfig::new("s", "n") },
+            options: OutputOptions::default(),
+            stats: Arc::default(),
+            book: Arc::default(),
+            rt: tokio::runtime::Builder::new_current_thread().build().unwrap().handle().clone(),
+        };
+        assert_eq!(worker(3).sender_config().encoder_threads, 3);
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert_eq!(worker(0).sender_config().encoder_threads, auto_encoder_threads(cores));
     }
 
     #[test]

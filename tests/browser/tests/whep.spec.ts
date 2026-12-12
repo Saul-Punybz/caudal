@@ -48,7 +48,9 @@ test.describe("WHEP playback in a real browser", () => {
     test.skip(!h264, `${browserName} offers no H.264 (packetization-mode=1) for WebRTC here`);
     await page.getByRole("radio", { name: "WebRTC" }).click();
 
-    const video = page.locator("video");
+    // While switching, the new player mounts beside the old LL-HLS one and
+    // replaces it once it paints, so pick the WebRTC <video> by its label.
+    const video = page.getByLabel("Live preview over WebRTC");
     await expect.poll(async () => video.evaluate((v: HTMLVideoElement) => v.readyState), { timeout: 20_000 }).toBeGreaterThanOrEqual(3);
     try {
       await expect.poll(async () => video.evaluate((v: HTMLVideoElement) => v.videoWidth), { timeout: 10_000 }).toBe(1280);

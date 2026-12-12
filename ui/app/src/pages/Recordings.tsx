@@ -5,22 +5,24 @@ import { CopyRow } from '../components/CopyRow';
 import { EmptyPanel } from '../components/EmptyPanel';
 import { ErrorBanner, ErrorState } from '../components/ErrorState';
 import { formatBytes, formatCount, formatDurationSecs } from '../format';
+import { useLang, useT } from '../i18n';
 
 /** Recordings (`crates/caudal-record`): closed-caption-free VOD copies of
  * whatever published, segmented as they go, playable while still live. */
 export function Recordings() {
   const { data: recordings, error, loading } = usePolling(listRecordings, 3000);
+  const { lang, t } = useLang();
 
   return (
     <main className="flex min-w-0 flex-grow flex-col gap-5 py-5 pl-2 pr-6">
       <header>
-        <h1 className="display m-0 text-4xl leading-none">Recordings</h1>
-        <p className="mt-1 text-sm text-on-surface-variant">VOD copies of what was published, by stream.</p>
+        <h1 className="display m-0 text-4xl leading-none">{t('Recordings')}</h1>
+        <p className="mt-1 text-sm text-on-surface-variant">{t('VOD copies of what was published, by stream.')}</p>
       </header>
 
       {loading && !recordings && (
         <div aria-live="polite" className="text-sm text-on-surface-variant">
-          Loading…
+          {t('Loading…')}
         </div>
       )}
 
@@ -30,9 +32,18 @@ export function Recordings() {
         <>
           {error && <ErrorBanner message={error.message} />}
           {recordings.length === 0 ? (
-            <EmptyPanel icon="video_library" title="No recordings yet">
+            <EmptyPanel icon="video_library" title={t('No recordings yet')}>
+              {lang === 'es' ? (
+                <>
+                  Activa <code className="num">[record]</code> en la configuración del servidor y publica una transmisión: los
+                  segmentos cerrados aparecen aquí a medida que se escriben.
+                </>
+              ) : (
+                <>
               Enable <code className="num">[record]</code> in the server config and publish a stream — closed segments show up
               here as they're written.
+                </>
+              )}
             </EmptyPanel>
           ) : (
             <div className="flex flex-col gap-5">
@@ -80,6 +91,7 @@ function summarizeRecordingTrack(t: RecordingTrack): string {
 function RecordingCard({ recording }: { recording: Recording }) {
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const t = useT();
   const live = recording.ended_at === null;
   const started = new Date(recording.started_at);
   const startedLabel = Number.isNaN(started.getTime()) ? recording.started_at : started.toLocaleString();
@@ -118,25 +130,25 @@ function RecordingCard({ recording }: { recording: Recording }) {
             <span className="ms ms-fill text-sm" aria-hidden="true">
               fiber_manual_record
             </span>
-            Recording
+            {t('Recording')}
           </span>
         ) : (
           <span className="num text-sm text-on-surface-variant">{formatDurationSecs(recording.duration_ms / 1000)}</span>
         )}
         <span className="num text-sm text-on-surface-variant">{formatBytes(recording.bytes)}</span>
-        <span className="num text-sm text-on-surface-variant">{formatCount(recording.segments)} segments</span>
+        <span className="num text-sm text-on-surface-variant">{t('{n} segments', { n: formatCount(recording.segments) })}</span>
         <div className="flex-grow" />
         <button
           type="button"
           onClick={() => void download()}
           disabled={downloading || live}
-          title={live ? 'Finish recording before downloading' : undefined}
+          title={live ? t('Finish recording before downloading') : undefined}
           className="state-layer flex h-9 items-center gap-1.5 rounded-full border border-outline px-4 text-sm font-semibold text-on-surface disabled:cursor-not-allowed disabled:opacity-50"
         >
           <span className={`ms text-lg ${downloading ? 'animate-spin' : ''}`} aria-hidden="true">
             {downloading ? 'sync' : 'download'}
           </span>
-          {downloading ? 'Downloading…' : 'Download'}
+          {downloading ? t('Downloading…') : t('Download')}
         </button>
       </div>
 
@@ -144,14 +156,14 @@ function RecordingCard({ recording }: { recording: Recording }) {
         <div className="num text-sm text-on-surface-variant">{recording.tracks.map(summarizeRecordingTrack).join(' · ')}</div>
       )}
 
-      <CopyRow icon="stream" label="Play (HLS VOD)" url={vodPlaylistUrl(recording.stream, recording.id)} />
+      <CopyRow icon="stream" label={t('Play (HLS VOD)')} url={vodPlaylistUrl(recording.stream, recording.id)} />
 
       {recording.error && (
         <div className="flex items-center gap-2 rounded-md bg-error-container px-3 py-2 text-sm text-on-error-container">
           <span className="ms text-lg" aria-hidden="true">
             warning
           </span>
-          Stopped early: {recording.error}
+          {t('Stopped early: {error}', { error: recording.error })}
         </div>
       )}
 
@@ -160,7 +172,7 @@ function RecordingCard({ recording }: { recording: Recording }) {
           <span className="ms text-lg" aria-hidden="true">
             warning
           </span>
-          Download failed: {downloadError}
+          {t('Download failed: {error}', { error: downloadError })}
         </div>
       )}
     </div>

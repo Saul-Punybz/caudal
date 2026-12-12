@@ -1,4 +1,5 @@
-//! Editing the config file from the API: add and remove pulls and pushes.
+//! Editing the config file from the API: add and remove pulls, pushes and
+//! OMT outputs.
 //!
 //! The file stays the source of truth. An edit is applied to the TOML text
 //! with `toml_edit` (comments, order and formatting the operator wrote are
@@ -14,11 +15,12 @@
 use std::io::Write as _;
 use std::path::Path;
 
-use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
 
-use crate::config::Config;
+use crate::config::{Config, OmtQuality};
 
-/// Where an entry lives in the file. Every one is `{ stream, url }`.
+/// Where an entry lives in the file. Every one is `{ stream, url }`, but an
+/// `[[omt.pull]]` may name its source (`source`) instead of a `url`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// `[[rtsp.pull]]`: a camera or server Caudal pulls from.
@@ -41,11 +43,14 @@ pub enum Kind {
     Restream,
     /// `[[webrtc.push]]`: Caudal pushes the stream to a WHIP endpoint.
     WhipPush,
+    /// `[[omt.pull]]`: Caudal receives an OMT source (`url` or `source`).
+    OmtPull,
 }
 
 impl Kind {
     fn path(self) -> &'static [&'static str] {
         match self {
+            Kind::OmtPull => &["omt", "pull"],
             Kind::RtspPull => &["rtsp", "pull"],
             Kind::SrtPush => &["srt", "push"],
             Kind::SrtPull => &["srt", "pull"],
@@ -72,6 +77,7 @@ impl Kind {
             Kind::UdpPush => "[[udp.push]]",
             Kind::Restream => "[[restream]]",
             Kind::WhipPush => "[[webrtc.push]]",
+            Kind::OmtPull => "[[omt.pull]]",
         }
     }
 
@@ -84,9 +90,10 @@ impl Kind {
             Some("http" | "https") if caudal_hls_pull::is_playlist_url(url) => Ok(Kind::HlsPull),
             Some("http" | "https") => Ok(Kind::HttpPull),
             Some("rtmp" | "rtmps") => Ok(Kind::RtmpPull),
+            Some("omt") => Ok(Kind::OmtPull),
             _ => Err(format!(
-                "pull url {url:?}: expected rtsp://, rtsps://, srt://, udp://, rtp://, http://, https://, rtmp:// \
-                 or rtmps://"
+                "pull url {url:?}: expected rtsp://, rtsps://, srt://, udp://, rtp://, http://, https://, rtmp://, \
+                 rtmps:// or omt:// (or `source` for an OMT source by name)"
             )),
         }
     }
@@ -107,8 +114,8 @@ impl Kind {
         }
     }
 
-    pub const PULLS: [Kind; 6] =
-        [Kind::RtspPull, Kind::SrtPull, Kind::UdpPull, Kind::HttpPull, Kind::HlsPull, Kind::RtmpPull];
+    pub const PULLS: [Kind; 7] =
+        [Kind::RtspPull, Kind::SrtPull, Kind::UdpPull, Kind::HttpPull, Kind::HlsPull, Kind::RtmpPull, Kind::OmtPull];
     pub const PUSHES: [Kind; 4] = [Kind::SrtPush, Kind::UdpPush, Kind::Restream, Kind::WhipPush];
 }
 
@@ -187,9 +194,21 @@ pub fn list(cfg: &Config, kinds: &[Kind]) -> Vec<EntryJson> {
             Kind::UdpPush => cfg.udp.push.iter().map(|e| (e.stream.clone(), e.url.clone())).collect(),
             Kind::Restream => cfg.restream.iter().map(|e| (e.stream.clone(), e.url.clone())).collect(),
             Kind::WhipPush => cfg.webrtc.push.iter().map(|e| (e.stream.clone(), e.url.clone())).collect(),
+            // `url`, or the source's full name when it is pulled by name.
+            Kind::OmtPull => cfg
+                .omt
+                .pull
+                .iter()
+                .map(|e| (e.stream.clone(), e.url.clone().or_else(|| e.source.clone()).unwrap_or_default()))
+                .collect(),
         };
-        // A WHIP endpoint may be https://, which `redact` leaves alone.
-        let mask = |u: &str| if k == Kind::WhipPush { caudal_webrtc::redact_whip_url(u) } else { redact(u) };
+        let mask = |u: &str| match k {
+            // A WHIP endpoint may be https://, which `redact` leaves alone.
+            Kind::WhipPush => caudal_webrtc::redact_whip_url(u),
+            // omt://host:port or "MACHINE (Name)": nothing secret in either.
+            Kind::OmtPull => u.to_owned(),
+            _ => redact(u),
+        };
         v.extend(pairs.into_iter().map(|(stream, url)| EntryJson { stream, url: mask(&url), section: k.section() }));
     }
     v
@@ -208,8 +227,37 @@ pub fn list_auto_pushes(cfg: &Config) -> Vec<EntryJson> {
         .collect()
 }
 
-fn array(doc: &mut DocumentMut, kind: Kind, create: bool) -> Result<Option<&mut ArrayOfTables>, String> {
-    let path = kind.path();
+/// One `[[omt.output]]` as `GET /api/v1/omt/outputs` lists it (the live
+/// status is added by the route).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OmtOutputRow {
+    pub stream: String,
+    pub name: String,
+    pub quality: &'static str,
+    pub encoder_threads: usize,
+}
+
+/// Every `[[omt.output]]` in `cfg`, in file order.
+pub fn list_omt_outputs(cfg: &Config) -> Vec<OmtOutputRow> {
+    cfg.omt
+        .output
+        .iter()
+        .map(|o| OmtOutputRow {
+            stream: o.stream.clone(),
+            name: o.name.clone(),
+            quality: o.quality.as_str(),
+            encoder_threads: o.encoder_threads,
+        })
+        .collect()
+}
+
+const OMT_OUTPUT: (&[&str], &str) = (&["omt", "output"], "[[omt.output]]");
+
+fn array<'a>(
+    doc: &'a mut DocumentMut,
+    (path, section): (&[&str], &str),
+    create: bool,
+) -> Result<Option<&'a mut ArrayOfTables>, String> {
     let mut table: &mut Table = doc.as_table_mut();
     for key in &path[..path.len() - 1] {
         if !table.contains_key(key) {
@@ -236,11 +284,52 @@ fn array(doc: &mut DocumentMut, kind: Kind, create: bool) -> Result<Option<&mut 
         .get_mut(last)
         .and_then(Item::as_array_of_tables_mut)
         .map(Some)
-        .ok_or_else(|| format!("{} in the config file is not an array of tables; edit it by hand", kind.section()))
+        .ok_or_else(|| format!("{section} in the config file is not an array of tables; edit it by hand"))
 }
 
 fn field<'a>(t: &'a Table, key: &str) -> Option<&'a str> {
     t.get(key).and_then(Item::as_str)
+}
+
+/// What identifies an entry besides its stream: `url`, or for an
+/// `[[omt.pull]]` by name its `source`.
+fn target(t: &Table) -> Option<&str> {
+    field(t, "url").or_else(|| field(t, "source"))
+}
+
+/// `text` with a table of `fields` appended to the array at `at`; `same`
+/// spots an entry that already exists (a conflict, not a second copy).
+fn append(
+    text: &str,
+    at: (&[&str], &str),
+    fields: Vec<(&str, Value)>,
+    same: impl Fn(&Table) -> bool,
+) -> Result<String, EditError> {
+    let mut doc: DocumentMut = text.parse().map_err(|e| EditError::Invalid(format!("config file: {e}")))?;
+    let arr = array(&mut doc, at, true).map_err(EditError::Invalid)?.expect("created");
+    if arr.iter().any(same) {
+        return Err(EditError::Exists);
+    }
+    let mut t = Table::new();
+    for (k, v) in fields {
+        t.insert(k, Item::Value(v));
+    }
+    arr.push(t);
+    Ok(doc.to_string())
+}
+
+/// `text` without the entries at `at` that `gone` matches, and how many.
+/// `NotFound` when nothing matched.
+fn remove_where(text: &str, at: (&[&str], &str), gone: impl Fn(&Table) -> bool) -> Result<(String, usize), EditError> {
+    let mut doc: DocumentMut = text.parse().map_err(|e| EditError::Invalid(format!("config file: {e}")))?;
+    let Some(arr) = array(&mut doc, at, false).map_err(EditError::Invalid)? else { return Err(EditError::NotFound) };
+    let before = arr.len();
+    arr.retain(|t| !gone(t));
+    let removed = before - arr.len();
+    if removed == 0 {
+        return Err(EditError::NotFound);
+    }
+    Ok((doc.to_string(), removed))
 }
 
 /// `text` with `{ stream, url }` appended to `kind`. An identical entry is
@@ -254,33 +343,65 @@ pub fn add_with(text: &str, kind: Kind, stream: &str, url: &str, token: Option<&
     if token.is_some() && kind != Kind::WhipPush {
         return Err(EditError::Invalid(format!("`token` only applies to {}", Kind::WhipPush.section())));
     }
-    let mut doc: DocumentMut = text.parse().map_err(|e| EditError::Invalid(format!("config file: {e}")))?;
-    let arr = array(&mut doc, kind, true).map_err(EditError::Invalid)?.expect("created");
-    if arr.iter().any(|t| field(t, "stream") == Some(stream) && field(t, "url") == Some(url)) {
-        return Err(EditError::Exists);
-    }
-    let mut t = Table::new();
-    t.insert("stream", value(stream));
-    t.insert("url", value(url));
+    let mut fields = vec![("stream", Value::from(stream)), ("url", Value::from(url))];
     if let Some(tok) = token {
-        t.insert("token", value(tok));
+        fields.push(("token", Value::from(tok)));
     }
-    arr.push(t);
-    Ok(doc.to_string())
+    append(text, (kind.path(), kind.section()), fields, |t| {
+        field(t, "stream") == Some(stream) && field(t, "url") == Some(url)
+    })
+}
+
+/// `text` with an `[[omt.pull]]` of the source named `source` (the full
+/// name `MACHINE (Name)`) into `stream`. Pulling by name follows the source
+/// when its address changes; [`add`] with an `omt://` URL pins the address.
+pub fn add_omt_source(text: &str, stream: &str, source: &str) -> Result<String, EditError> {
+    let k = Kind::OmtPull;
+    let fields = vec![("stream", Value::from(stream)), ("source", Value::from(source))];
+    append(text, (k.path(), k.section()), fields, |t| {
+        field(t, "stream") == Some(stream) && field(t, "source") == Some(source)
+    })
 }
 
 /// `text` without the `kind` entries of `stream` (only the one with `url`
-/// when given). `NotFound` when nothing matched.
+/// when given; for an `[[omt.pull]]` by name, `url` matches its `source`).
+/// `NotFound` when nothing matched.
 pub fn remove(text: &str, kind: Kind, stream: &str, url: Option<&str>) -> Result<(String, usize), EditError> {
-    let mut doc: DocumentMut = text.parse().map_err(|e| EditError::Invalid(format!("config file: {e}")))?;
-    let Some(arr) = array(&mut doc, kind, false).map_err(EditError::Invalid)? else { return Err(EditError::NotFound) };
-    let before = arr.len();
-    arr.retain(|t| !(field(t, "stream") == Some(stream) && url.is_none_or(|u| field(t, "url") == Some(u))));
-    let removed = before - arr.len();
-    if removed == 0 {
-        return Err(EditError::NotFound);
+    remove_where(text, (kind.path(), kind.section()), |t| {
+        field(t, "stream") == Some(stream) && url.is_none_or(|u| target(t) == Some(u))
+    })
+}
+
+/// A new `[[omt.output]]`: `stream` sent as the OMT source `name`.
+/// `quality` and `encoder_threads` are written only when given.
+#[derive(Debug, Clone, Copy)]
+pub struct OmtOutputAdd<'a> {
+    pub stream: &'a str,
+    pub name: &'a str,
+    pub quality: Option<OmtQuality>,
+    pub encoder_threads: Option<usize>,
+}
+
+/// `text` with an `[[omt.output]]` appended. A name already in use is a
+/// conflict: names are unique among outputs (receivers pick by name).
+pub fn add_omt_output(text: &str, o: OmtOutputAdd<'_>) -> Result<String, EditError> {
+    let mut fields = vec![("stream", Value::from(o.stream)), ("name", Value::from(o.name))];
+    if let Some(q) = o.quality {
+        fields.push(("quality", Value::from(q.as_str())));
     }
-    Ok((doc.to_string(), removed))
+    if let Some(n) = o.encoder_threads {
+        let n = i64::try_from(n).map_err(|_| EditError::Invalid(format!("encoder_threads {n} is too large")))?;
+        fields.push(("encoder_threads", Value::from(n)));
+    }
+    append(text, OMT_OUTPUT, fields, |t| field(t, "name") == Some(o.name))
+}
+
+/// `text` without the `[[omt.output]]`s of `stream` (only the one called
+/// `name` when given). `NotFound` when nothing matched.
+pub fn remove_omt_output(text: &str, stream: &str, name: Option<&str>) -> Result<(String, usize), EditError> {
+    remove_where(text, OMT_OUTPUT, |t| {
+        field(t, "stream") == Some(stream) && name.is_none_or(|n| field(t, "name") == Some(n))
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -427,6 +548,7 @@ mod tests {
         assert_eq!(Kind::for_pull("https://cdn.example/live/index.m3u8"), Ok(Kind::HlsPull));
         assert_eq!(Kind::for_pull("http://h/Master.M3U8?token=x"), Ok(Kind::HlsPull));
         assert_eq!(Kind::for_pull("http://h/stream.ts?list=a.m3u8"), Ok(Kind::HttpPull), "the path decides");
+        assert_eq!(Kind::for_pull("omt://10.0.0.7:6400"), Ok(Kind::OmtPull));
         assert_eq!(Kind::for_push("rtmp://h/a/k"), Ok(Kind::Restream));
         assert_eq!(Kind::for_push("srt://h:1"), Ok(Kind::SrtPush));
         assert_eq!(Kind::for_push("udp://10.0.0.20:5000"), Ok(Kind::UdpPush));
@@ -434,6 +556,80 @@ mod tests {
         assert_eq!(Kind::for_push("whip://h/whip/a"), Ok(Kind::WhipPush));
         assert_eq!(Kind::for_push("whip+http://h:8080/whip/a"), Ok(Kind::WhipPush));
         assert!(Kind::for_push("http://h:1").is_err());
+    }
+
+    #[test]
+    fn omt_pulls_by_url_or_by_name() {
+        let base = "# studio\n[omt]\ninterfaces = [\"en0\"] # the production LAN\n";
+        let out = add(base, Kind::OmtPull, "vmix", "omt://10.0.0.7:6400").unwrap();
+        let out = add_omt_source(&out, "obs", "STUDIO-PC (OBS Program)").unwrap();
+        assert!(out.starts_with("# studio\n") && out.contains("# the production LAN"), "{out}");
+        let cfg = check(&out).unwrap();
+        assert_eq!(cfg.omt.interfaces, ["en0"], "the [omt] keys stay: {out}");
+        assert_eq!(cfg.omt.pull[0].url.as_deref(), Some("omt://10.0.0.7:6400"));
+        assert_eq!(
+            (cfg.omt.pull[1].stream.as_str(), cfg.omt.pull[1].source.as_deref()),
+            ("obs", Some("STUDIO-PC (OBS Program)"))
+        );
+        let rows = list(&cfg, &Kind::PULLS);
+        assert_eq!(
+            rows.iter().map(|r| (r.url.as_str(), r.section)).collect::<Vec<_>>(),
+            [("omt://10.0.0.7:6400", "[[omt.pull]]"), ("STUDIO-PC (OBS Program)", "[[omt.pull]]")]
+        );
+        assert_eq!(add_omt_source(&out, "obs", "STUDIO-PC (OBS Program)"), Err(EditError::Exists));
+        // Same stream twice, or a name that is not "MACHINE (Name)": the check refuses.
+        assert!(check(&add_omt_source(&out, "vmix", "STUDIO-PC (Other)").unwrap()).unwrap_err().contains("duplicate"));
+        assert!(check(&add_omt_source(&out, "x", "no-parens").unwrap()).unwrap_err().contains("MACHINE (Name)"));
+
+        // Removal by stream, or by stream and source name.
+        assert_eq!(remove(&out, Kind::OmtPull, "obs", Some("STUDIO-PC (Other)")), Err(EditError::NotFound));
+        let (one, n) = remove(&out, Kind::OmtPull, "obs", Some("STUDIO-PC (OBS Program)")).unwrap();
+        assert_eq!(n, 1);
+        let (none, _) = remove(&one, Kind::OmtPull, "vmix", None).unwrap();
+        let cfg = check(&none).unwrap();
+        assert!(cfg.omt.pull.is_empty());
+        assert_eq!(cfg.omt.interfaces, ["en0"]);
+        assert!(none.contains("# the production LAN"), "{none}");
+    }
+
+    #[test]
+    fn omt_outputs_add_and_remove() {
+        let out =
+            add_omt_output(FILE, OmtOutputAdd { stream: "cam1", name: "Lobby", quality: None, encoder_threads: None })
+                .unwrap();
+        let out = add_omt_output(
+            &out,
+            OmtOutputAdd {
+                stream: "cam1",
+                name: "Lobby HQ",
+                quality: Some(OmtQuality::High),
+                encoder_threads: Some(8),
+            },
+        )
+        .unwrap();
+        assert!(out.starts_with("# my server\n") && out.contains("stream = \"cam1\" # lobby"), "{out}");
+        assert!(out.contains("[[omt.output]]\nstream = \"cam1\"\nname = \"Lobby\"\n"), "{out}");
+        let cfg = check(&out).unwrap();
+        assert_eq!(
+            list_omt_outputs(&cfg),
+            [
+                OmtOutputRow { stream: "cam1".into(), name: "Lobby".into(), quality: "default", encoder_threads: 0 },
+                OmtOutputRow { stream: "cam1".into(), name: "Lobby HQ".into(), quality: "high", encoder_threads: 8 },
+            ]
+        );
+        let taken = OmtOutputAdd { stream: "other", name: "Lobby", quality: None, encoder_threads: None };
+        assert_eq!(add_omt_output(&out, taken), Err(EditError::Exists), "names are unique");
+        let parens = OmtOutputAdd { stream: "cam1", name: "Lobby (2)", quality: None, encoder_threads: None };
+        assert!(check(&add_omt_output(&out, parens).unwrap()).unwrap_err().contains("parentheses"));
+
+        let (one, n) = remove_omt_output(&out, "cam1", Some("Lobby HQ")).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(check(&one).unwrap().omt.output[0].name, "Lobby");
+        assert_eq!(remove_omt_output(&one, "cam2", None), Err(EditError::NotFound));
+        let (none, n) = remove_omt_output(&out, "cam1", None).unwrap();
+        assert_eq!(n, 2);
+        assert!(check(&none).unwrap().omt.output.is_empty());
+        assert_eq!(remove_omt_output(FILE, "cam1", None), Err(EditError::NotFound), "section absent");
     }
 
     #[test]

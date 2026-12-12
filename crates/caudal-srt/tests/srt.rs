@@ -340,11 +340,12 @@ async fn h264_aac_publish_end_to_end() {
         eprintln!("SKIP (partial): ffprobe not installed, HLS playback not verified");
     }
 
-    // Hang up (srt-live-transmit never exits on its own; see `Pipeline`);
-    // the stream must disappear within 5 s of the disconnect.
+    // Hang up (srt-live-transmit never exits on its own; see `Pipeline`).
+    // Killed without an SRT shutdown, the publisher is noticed by the 5 s
+    // peer-idle timer (`PEER_IDLE`), so allow 7 s.
     drop(pipeline);
-    let gone = wait_for(Duration::from_secs(5), || server.registry.get("test").is_none().then_some(())).await;
-    assert!(gone.is_some(), "stream 'test' was not removed within 5s of the publisher disconnecting");
+    let gone = wait_for(Duration::from_secs(7), || server.registry.get("test").is_none().then_some(())).await;
+    assert!(gone.is_some(), "stream 'test' was not removed within 7s of the publisher disconnecting");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -394,7 +395,7 @@ async fn passphrase_required_and_enforced() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn disconnect_ends_the_stream_within_5s() {
+async fn disconnect_ends_the_stream_after_peer_idle() {
     if !have("ffmpeg") || !have("srt-live-transmit") {
         eprintln!("SKIP: ffmpeg and/or srt-live-transmit not installed");
         return;
@@ -407,10 +408,10 @@ async fn disconnect_ends_the_stream_within_5s() {
     wait_for(Duration::from_secs(10), || server.registry.get("dc")).await.expect("stream 'dc' never appeared");
 
     // Kill the pipeline outright (not a clean `-t` exit) and confirm the
-    // stream is gone within 5s.
+    // stream is gone once the 5 s peer-idle timer fires (plus slack).
     drop(pipeline);
-    let gone = wait_for(Duration::from_secs(5), || server.registry.get("dc").is_none().then_some(())).await;
-    assert!(gone.is_some(), "stream 'dc' was not removed within 5s of a hard disconnect");
+    let gone = wait_for(Duration::from_secs(7), || server.registry.get("dc").is_none().then_some(())).await;
+    assert!(gone.is_some(), "stream 'dc' was not removed within 7s of a hard disconnect");
 }
 
 /// Pull: `play/<name>` serves a live stream as MPEG-TS. Publishes with the

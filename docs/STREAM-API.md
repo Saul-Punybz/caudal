@@ -30,7 +30,7 @@ One edit runs at a time.
 | `POST /api/v1/pulls` `{"stream": "cam1", "url": "rtsp://10.0.0.5/live"}` | adds a `[[rtsp.pull]]` |
 | `DELETE /api/v1/pulls/{stream}[?url=...]` | removes the stream's pulls (only that url when given) |
 
-A pull can be `rtsp://`/`rtsps://` (`[[rtsp.pull]]`), `srt://` (`[[srt.pull]]`, Caudal calls the listener), `udp://`/`rtp://` (`[[udp.pull]]`, MPEG-TS over UDP), `http://`/`https://` with a path ending in `.m3u8` (`[[hls.pull]]`, an HLS or LL-HLS playlist), any other `http://`/`https://` (`[[http.pull]]`, MPEG-TS served over HTTP) or `rtmp://`/`rtmps://` (`[[rtmp.pull]]`, Caudal plays from a remote RTMP server). A stream can have one pull, across all of them. See `docs/PULL-INPUTS.md`.
+A pull can be `rtsp://`/`rtsps://` (`[[rtsp.pull]]`), `srt://` (`[[srt.pull]]`, Caudal calls the listener), `udp://`/`rtp://` (`[[udp.pull]]`, MPEG-TS over UDP), `http://`/`https://` with a path ending in `.m3u8` (`[[hls.pull]]`, an HLS or LL-HLS playlist), any other `http://`/`https://` (`[[http.pull]]`, MPEG-TS served over HTTP) or `rtmp://`/`rtmps://` (`[[rtmp.pull]]`, Caudal plays from a remote RTMP server), or `omt://host:port` (`[[omt.pull]]`). An OMT source can also be added by its full name: `{"stream": "vmix", "source": "STUDIO-PC (vMix - Output 1)"}` (`url` or `source`, not both). A stream can have one pull, across all of them. See `docs/PULL-INPUTS.md`; OMT pulls and the OMT output routes (`/api/v1/omt/outputs`) in `docs/OMT.md`.
 
 `state` is `live` or `connecting` for an always-on pull, and `idle`,
 `starting`, `live`, `stopping` or `failed` for an `on_demand = true` one

@@ -9,6 +9,7 @@ use std::time::Duration;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::broadcast;
 
+use crate::events::{Direction, Link, LinkEvents, Notifier, ServerEvent};
 use crate::gate::{Access, Denied, Gate, Rewrite, RewriteRequest, StreamKeys};
 use crate::media::{Cue, Frame, TrackInfo, valid_stream_name};
 use crate::session::{Session, Sessions};
@@ -43,6 +44,8 @@ pub struct Registry {
     demand: RwLock<Vec<(&'static str, Arc<dyn Demand>)>>,
     /// Open viewer sessions and kick blocks.
     sessions: Arc<Sessions>,
+    /// Server events for the webhooks (see [`crate::events`]).
+    events: Notifier,
 }
 
 /// Longest [`Registry::get_or_demand`] waits for a [`Demand`] to bring a
@@ -64,6 +67,7 @@ pub trait Demand: Send + Sync + 'static {
 
 impl Default for Registry {
     fn default() -> Self {
+        let events = Notifier::default();
         Self {
             streams: Mutex::default(),
             published: broadcast::channel(64).0,
@@ -72,7 +76,8 @@ impl Default for Registry {
             rewrite: RwLock::new(None),
             keys: RwLock::new(None),
             demand: RwLock::new(Vec::new()),
-            sessions: Arc::default(),
+            sessions: Arc::new(Sessions::with_events(events.clone())),
+            events,
         }
     }
 }
@@ -91,6 +96,32 @@ impl Registry {
     /// Names of streams whose publisher went away, from now on.
     pub fn subscribe_ends(&self) -> broadcast::Receiver<Arc<str>> {
         self.ended.subscribe()
+    }
+
+    /// Every [`ServerEvent`] from now on (the `[hooks]` webhooks).
+    pub fn subscribe_events(&self) -> broadcast::Receiver<ServerEvent> {
+        self.events.subscribe()
+    }
+
+    /// Reports `ev` to the event listeners, if any. Never blocks.
+    pub fn notify(&self, ev: ServerEvent) {
+        self.events.send(ev);
+    }
+
+    /// Whether anyone listens for events: lets a caller skip building one.
+    pub fn events_heard(&self) -> bool {
+        self.events.heard()
+    }
+
+    /// The event reporter for one push or pull; `url` must be redacted.
+    pub fn link_events(
+        &self,
+        direction: Direction,
+        protocol: &'static str,
+        stream: &str,
+        url: impl Into<String>,
+    ) -> LinkEvents {
+        LinkEvents::new(self.events.clone(), Link { direction, protocol, stream: stream.to_owned(), url: url.into() })
     }
 
     /// Installs (or replaces, e.g. on a config reload) the access policy.
@@ -290,8 +321,9 @@ impl Registry {
         map.insert(name, stream.clone());
         drop(map);
         let _ = self.published.send(stream.clone());
+        self.events.send(ServerEvent::StreamStarted { stream: stream.name().to_owned() });
         tracing::info!(stream = %stream.name(), "publish started");
-        Ok(Publisher { registry: self.clone(), stream })
+        Ok(Publisher { registry: self.clone(), stream, started: std::time::Instant::now() })
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<Stream>> {
@@ -363,6 +395,7 @@ impl Registry {
 pub struct Publisher {
     registry: Arc<Registry>,
     stream: Arc<Stream>,
+    started: std::time::Instant,
 }
 
 impl Publisher {
@@ -396,6 +429,13 @@ impl Drop for Publisher {
         }
         drop(map);
         let _ = self.registry.ended.send(self.stream.name().into());
+        if self.registry.events.heard() {
+            self.registry.events.send(ServerEvent::StreamEnded {
+                stream: self.stream.name().to_owned(),
+                duration_secs: self.started.elapsed().as_secs(),
+                bytes_in: self.stream.stats().bytes_in,
+            });
+        }
         tracing::info!(stream = %self.stream.name(), "publish ended");
     }
 }

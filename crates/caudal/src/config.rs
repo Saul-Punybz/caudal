@@ -1113,6 +1113,16 @@ pub enum OmtQuality {
 }
 
 impl OmtQuality {
+    /// As the config spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OmtQuality::Default => "default",
+            OmtQuality::Low => "low",
+            OmtQuality::Medium => "medium",
+            OmtQuality::High => "high",
+        }
+    }
+
     pub fn to_omt(self) -> open_media_transport::command::Quality {
         use open_media_transport::command::Quality;
         match self {
@@ -1171,8 +1181,8 @@ pub struct OmtOutputEntry {
     pub name: String,
     #[serde(default)]
     pub quality: OmtQuality,
-    /// VMX encoder threads. 0 (the default): pick from the frame size, as
-    /// libomtnet does.
+    /// VMX encoder threads. 0 (the default): half the machine's hardware
+    /// threads, 1 to 8.
     #[serde(default)]
     pub encoder_threads: usize,
     /// Listen only on this local address. Absent: every interface.
@@ -1187,6 +1197,36 @@ pub struct OmtOutputEntry {
     /// Absent: the OMT library's default cap (128).
     #[serde(default)]
     pub max_connections: Option<usize>,
+    /// How H.264 is decoded before the VMX encode: "auto" (default),
+    /// "cpu", "ffmpeg" or "hw".
+    #[serde(default)]
+    pub decode: OmtDecode,
+}
+
+/// `[[omt.output]] decode`.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OmtDecode {
+    /// In process up to 1080p30, on a hardware decoder above.
+    #[default]
+    Auto,
+    /// In process (`rusty_h264`, one thread).
+    Cpu,
+    /// ffmpeg in software, several threads.
+    Ffmpeg,
+    /// ffmpeg on a hardware decoder (software if none opens).
+    Hw,
+}
+
+impl OmtDecode {
+    pub fn to_omt(self) -> caudal_omt::VideoDecode {
+        match self {
+            OmtDecode::Auto => caudal_omt::VideoDecode::Auto,
+            OmtDecode::Cpu => caudal_omt::VideoDecode::Cpu,
+            OmtDecode::Ffmpeg => caudal_omt::VideoDecode::Ffmpeg,
+            OmtDecode::Hw => caudal_omt::VideoDecode::Hw,
+        }
+    }
 }
 
 /// Security settings the config accepts and validates but the pinned OMT
@@ -1384,6 +1424,7 @@ impl OmtSection {
                 discovery: discovery.clone(),
                 bind: o.bind,
                 max_connections: o.max_connections,
+                decode: o.decode.to_omt(),
             })
             .collect()
     }
@@ -1397,12 +1438,15 @@ pub struct TranscodeSection {
     /// "ffmpeg" (default) or "rusty_h264".
     pub engine: String,
     pub ffmpeg: std::path::PathBuf,
+    /// Video encoder for the ffmpeg engine: "none" (libx264, default),
+    /// "auto", "nvenc", "qsv", "amf", "vaapi" or "videotoolbox".
+    pub hw: String,
     pub ladder: Vec<LadderEntry>,
 }
 
 impl Default for TranscodeSection {
     fn default() -> Self {
-        Self { engine: "ffmpeg".into(), ffmpeg: "ffmpeg".into(), ladder: Vec::new() }
+        Self { engine: "ffmpeg".into(), ffmpeg: "ffmpeg".into(), hw: "none".into(), ladder: Vec::new() }
     }
 }
 
@@ -1432,6 +1476,9 @@ impl TranscodeSection {
         &self,
         buffer: BufferConfig,
     ) -> Result<Option<caudal_transcode::TranscodeConfig>, String> {
+        let hw = caudal_transcode::Hw::parse(&self.hw).ok_or_else(|| {
+            format!("[transcode] unknown hw `{}` (none, auto, nvenc, qsv, amf, vaapi or videotoolbox)", self.hw)
+        })?;
         if self.ladder.is_empty() {
             return Ok(None);
         }
@@ -1470,6 +1517,7 @@ impl TranscodeSection {
                 .collect(),
             engine,
             ffmpeg: self.ffmpeg.clone(),
+            hw,
             buffer,
         }))
     }
@@ -2321,13 +2369,33 @@ impl AccessSection {
     }
 }
 
-/// Signed webhooks (Standard Webhooks) on stream start and end.
+/// Signed webhooks (Standard Webhooks) on server events: stream, viewer,
+/// push, pull, recording, reload, health. `docs/WEBHOOKS.md`.
 #[derive(Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct HooksSection {
     pub urls: Vec<String>,
     /// `whsec_...`
     pub secret: Option<String>,
+    /// What `urls` receive: event names, `group.*` or `*`. Empty: only
+    /// `stream.started` / `stream.ended`, as before events were added.
+    pub events: Vec<String>,
+    /// `stream.bandwidth` fires when a stream's incoming bitrate goes over
+    /// this (kbps); unset: never.
+    pub bandwidth_kbps: Option<u64>,
+    /// More receivers, each with its own `events` (and optionally secret).
+    #[serde(rename = "endpoint")]
+    pub endpoints: Vec<HookEndpointSection>,
+}
+
+/// One `[[hooks.endpoint]]`.
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct HookEndpointSection {
+    pub url: String,
+    /// `whsec_...`; unset: `[hooks] secret`.
+    pub secret: Option<String>,
+    pub events: Vec<String>,
 }
 
 /// Hand-written so `{:?}` never prints `secret` or `urls` in full.
@@ -2336,19 +2404,50 @@ impl std::fmt::Debug for HooksSection {
         f.debug_struct("HooksSection")
             .field("urls", &self.urls.iter().map(|u| caudal_core::net::redact_url_host(u)).collect::<Vec<_>>())
             .field("secret", &self.secret.as_ref().map(|_| "****"))
+            .field("events", &self.events)
+            .field("bandwidth_kbps", &self.bandwidth_kbps)
+            .field("endpoints", &self.endpoints)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for HookEndpointSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookEndpointSection")
+            .field("url", &caudal_core::net::redact_url_host(&self.url))
+            .field("secret", &self.secret.as_ref().map(|_| "****"))
+            .field("events", &self.events)
             .finish()
     }
 }
 
 impl HooksSection {
     pub fn to_hooks_config(&self) -> Result<Option<caudal_auth::HooksConfig>, String> {
-        match (self.urls.is_empty(), &self.secret) {
-            (true, _) => Ok(None),
-            (false, Some(secret)) => {
-                Ok(Some(caudal_auth::HooksConfig { urls: self.urls.clone(), secret: secret.clone() }))
-            }
-            (false, None) => Err("[hooks] `urls` need a `secret` (whsec_...) to sign with".into()),
+        let need_secret = |what: &str| format!("[hooks] {what} need a `secret` (whsec_...) to sign with");
+        caudal_auth::validate_event_patterns(&self.events).map_err(|e| format!("[hooks] events: {e}"))?;
+        if self.bandwidth_kbps == Some(0) {
+            return Err("[hooks] bandwidth_kbps must be at least 1".into());
         }
+        let mut cfg = match (self.urls.is_empty(), &self.secret) {
+            (true, _) => caudal_auth::HooksConfig::default(),
+            (false, Some(secret)) => caudal_auth::HooksConfig::new(self.urls.clone(), secret, self.events.clone()),
+            (false, None) => return Err(need_secret("`urls`")),
+        };
+        for (i, e) in self.endpoints.iter().enumerate() {
+            if !(e.url.starts_with("http://") || e.url.starts_with("https://")) {
+                return Err(format!("[[hooks.endpoint]] #{}: `url` must be http(s)", i + 1));
+            }
+            caudal_auth::validate_event_patterns(&e.events)
+                .map_err(|err| format!("[[hooks.endpoint]] #{} events: {err}", i + 1))?;
+            let secret =
+                e.secret.as_ref().or(self.secret.as_ref()).ok_or_else(|| need_secret("`[[hooks.endpoint]]`s"))?;
+            cfg.endpoints.push(caudal_auth::HookEndpoint {
+                url: e.url.clone(),
+                secret: secret.clone(),
+                events: e.events.clone(),
+            });
+        }
+        Ok((!cfg.endpoints.is_empty()).then_some(cfg))
     }
 }
 
@@ -2566,12 +2665,15 @@ impl Config {
     }
 
     /// Streams another ingest already publishes, which an `[[omt.pull]]`
-    /// must not also publish: `(stream, "a [[channel]]")`.
+    /// must not also publish: `(stream, "a [[channel]]")`. Every other pull
+    /// kind is one (one pull per stream, as among the other kinds).
     fn omt_taken_streams(&self) -> Vec<(&str, String)> {
         let mut taken: Vec<(&str, String)> = Vec::new();
         taken.extend(self.channel.iter().map(|c| (c.name.as_str(), "a [[channel]]".to_string())));
         taken.extend(self.failover.iter().map(|f| (f.stream.as_str(), "a [[failover]] stream".to_string())));
-        taken.extend(self.rtsp.pull.iter().map(|p| (p.stream.as_str(), "an [[rtsp.pull]]".to_string())));
+        taken.extend(
+            self.pull_specs().into_iter().map(|(section, stream, ..)| (stream, format!("pulled by {section}"))),
+        );
         taken
     }
 
@@ -2659,6 +2761,7 @@ impl Config {
                 ladders: Vec::new(),
                 engine: caudal_transcode::Engine::Ffmpeg,
                 ffmpeg: self.transcode.ffmpeg.clone(),
+                hw: caudal_transcode::Hw::parse(&self.transcode.hw).unwrap_or_default(),
                 buffer,
             }
         })
@@ -2961,6 +3064,33 @@ mod tests {
     }
 
     #[test]
+    fn transcode_hw_option() {
+        let ladder = "[[transcode.ladder]]\nstreams = [\"*\"]\n\
+                      [[transcode.ladder.rendition]]\nlabel = \"480p\"\nheight = 480\nvideo_kbps = 1000\n";
+        let hw = |v: Option<&str>| {
+            let hw = v.map(|v| format!("hw = \"{v}\"\n")).unwrap_or_default();
+            let cfg: Config = toml::from_str(&format!("[transcode]\n{hw}{ladder}")).unwrap();
+            cfg.validate().map(|()| cfg.transcode_runtime_config(BufferConfig::default()).hw)
+        };
+        assert_eq!(hw(None), Ok(caudal_transcode::Hw::None), "software unless asked");
+        for (name, want) in [
+            ("none", caudal_transcode::Hw::None),
+            ("auto", caudal_transcode::Hw::Auto),
+            ("nvenc", caudal_transcode::Hw::Nvenc),
+            ("qsv", caudal_transcode::Hw::Qsv),
+            ("amf", caudal_transcode::Hw::Amf),
+            ("vaapi", caudal_transcode::Hw::Vaapi),
+            ("videotoolbox", caudal_transcode::Hw::VideoToolbox),
+        ] {
+            assert_eq!(hw(Some(name)), Ok(want), "{name}");
+        }
+        assert!(hw(Some("cuda")).unwrap_err().contains("unknown hw `cuda`"));
+        // Checked even without ladders.
+        let cfg: Config = toml::from_str("[transcode]\nhw = \"gpu\"\n").unwrap();
+        assert!(cfg.validate().unwrap_err().contains("unknown hw"));
+    }
+
+    #[test]
     fn omt_section_parses_with_defaults() {
         let cfg: Config = toml::from_str("").unwrap();
         assert_eq!(cfg.omt, OmtSection::default());
@@ -3075,6 +3205,8 @@ encoder_threads = 4
         assert!(bad(channel).contains("also a [[channel]]"));
         let rtsp = "[[rtsp.pull]]\nstream = \"cam\"\nurl = \"rtsp://x/y\"\n[[omt.pull]]\nstream = \"cam\"\nurl = \"omt://h:1\"\n";
         assert!(bad(rtsp).contains("[[rtsp.pull]]"));
+        let srt = "[[srt.pull]]\nstream = \"cam\"\nurl = \"srt://h:9000\"\n[[omt.pull]]\nstream = \"cam\"\nurl = \"omt://h:1\"\n";
+        assert!(bad(srt).contains("also pulled by [[srt.pull]]"), "one pull per stream, OMT included");
         let quality = toml::from_str::<Config>(&pull("url = \"omt://h:1\"\nquality = \"ultra\"\n")).unwrap_err();
         assert!(quality.to_string().contains("ultra"), "{quality}");
         let typo = toml::from_str::<Config>(&pull("url = \"omt://h:1\"\nvideo_kbs = 1\n")).unwrap_err();

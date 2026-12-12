@@ -1,18 +1,20 @@
+import { useT } from '../i18n';
 import type { ConfigEntry } from '../api';
 
 /** Read-only table of configured pulls or pushes (`stream`, `url`,
  * `section`), the shape `GET /api/v1/pulls` and `/api/v1/pushes` share.
  * URLs arrive with their secrets already masked by the server. */
 export function ConfigTable({ label, entries }: { label: string; entries: ConfigEntry[] }) {
+  const t = useT();
   return (
     <div role="table" aria-label={label} className="flex flex-col overflow-hidden rounded-lg bg-surface-container-low">
       <div
         role="row"
         className="grid grid-cols-[1fr_2.2fr_1fr] gap-3 border-b border-outline-variant px-5 py-2 text-xs font-medium uppercase tracking-wide text-on-surface-variant"
       >
-        <span role="columnheader">Stream</span>
+        <span role="columnheader">{t('Stream')}</span>
         <span role="columnheader">URL</span>
-        <span role="columnheader">Config section</span>
+        <span role="columnheader">{t('Config section')}</span>
       </div>
       {entries.map((e, i) => (
         <div

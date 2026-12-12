@@ -122,6 +122,7 @@ pub fn run(config_path: Option<&Path>, opts: &Options) -> Report {
     check_ffmpeg(&cfg, &mut checks);
     check_thumbnail_ffmpeg(&cfg, &mut checks);
     check_omt_ffmpeg(&cfg, &mut checks);
+    check_omt_decode(&cfg, &mut checks);
     check_hook_hosts(&cfg, resolve_host, &mut checks);
     check_ulimit(&cfg, &mut checks);
     check_captions(&mut checks);
@@ -614,6 +615,7 @@ fn check_ffmpeg(cfg: &Config, checks: &mut Vec<Check>) {
         Ok(out) if out.status.success() => {
             let first_line = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").to_string();
             checks.push(Check::ok("ffmpeg", first_line));
+            check_transcode_hw(cfg, checks);
         }
         Ok(out) => checks.push(Check::fail(
             "ffmpeg",
@@ -626,6 +628,42 @@ fn check_ffmpeg(cfg: &Config, checks: &mut Vec<Check>) {
             "install ffmpeg and make sure it is on PATH, or set [transcode] engine = \"rusty_h264\"",
         )),
     }
+}
+
+/// `[transcode] hw`: the same short test encode the transcoder runs when a
+/// source starts, so the answer here is the encoder it will use.
+fn check_transcode_hw(cfg: &Config, checks: &mut Vec<Check>) {
+    let Some(hw) = caudal_transcode::Hw::parse(&cfg.transcode.hw).filter(|h| *h != caudal_transcode::Hw::None) else {
+        return;
+    };
+    let name = "transcode hw";
+    match caudal_transcode::hw::resolve(&cfg.transcode.ffmpeg, hw) {
+        caudal_transcode::Hw::None => checks.push(Check::warn(
+            name,
+            format!("hw = \"{}\": no hardware encoder passed the test encode; transcodes use libx264", hw.as_str()),
+            "check the GPU driver and that this ffmpeg build has the encoder (ffmpeg -encoders), or set hw = \"none\"",
+        )),
+        found => {
+            let gpu = if found.gpu_pipeline() { ", decode and scaling on the GPU" } else { "" };
+            checks.push(Check::ok(name, format!("hw = \"{}\": {}{gpu}", hw.as_str(), found.encoder())));
+        }
+    }
+}
+
+/// `[[omt.output]] decode = "hw"` (or `"auto"`, above 1080p30): which
+/// hardware decoder ffmpeg opens. Informational: without one the output
+/// decodes in software.
+fn check_omt_decode(cfg: &Config, checks: &mut Vec<Check>) {
+    use crate::config::OmtDecode;
+    if !cfg.omt.output.iter().any(|o| matches!(o.decode, OmtDecode::Auto | OmtDecode::Hw)) {
+        return;
+    }
+    let ffmpeg = cfg.omt.ffmpeg(&cfg.transcode);
+    let detail = match caudal_transcode::hw::hwaccel(ffmpeg) {
+        Some(h) => format!("hardware decoder: -hwaccel {h}"),
+        None => "no hardware decoder opens; large sources decode in software on ffmpeg threads".to_owned(),
+    };
+    checks.push(Check::ok("omt output decode", detail));
 }
 
 /// Dashboard thumbnails (`GET /api/v1/streams/{name}/thumbnail.jpg`) run
@@ -737,6 +775,7 @@ fn check_hook_hosts(cfg: &Config, resolve: impl Fn(&str, u16) -> io::Result<Vec<
 /// A conservative floor: one fd per HTTP/RTMP/SRT connection plus files
 /// for HLS segments and recordings. A busy server needs far more; this
 /// only catches the default (usually 256 or 1024) that guarantees trouble.
+#[cfg(unix)]
 const RECOMMENDED_NOFILE: u64 = 4096;
 
 #[cfg(unix)]
@@ -1206,6 +1245,35 @@ mod tests {
         .unwrap();
         check_omt_ffmpeg(&cfg, &mut checks);
         assert_eq!(find(&checks, "ffmpeg (omt)").status, Status::Fail);
+    }
+
+    #[test]
+    fn transcode_hw_check() {
+        let mut checks = Vec::new();
+        check_transcode_hw(&Config::default(), &mut checks);
+        assert!(checks.is_empty(), "hw = \"none\" (default) runs no test encode");
+        let cfg: Config =
+            toml::from_str("[transcode]\nffmpeg = \"/nonexistent/ffmpeg-binary\"\nhw = \"nvenc\"\n").unwrap();
+        check_transcode_hw(&cfg, &mut checks);
+        let c = find(&checks, "transcode hw");
+        assert_eq!(c.status, Status::Warn);
+        assert!(c.detail.contains("libx264"), "{}", c.detail);
+    }
+
+    #[test]
+    fn omt_decode_check_only_when_it_may_use_hardware() {
+        let output = |decode: &str| {
+            toml::from_str::<Config>(&format!(
+                "[omt]\nffmpeg = \"/nonexistent/ffmpeg-binary\"\n\
+                 [[omt.output]]\nstream = \"a\"\nname = \"A\"\n{decode}"
+            ))
+            .unwrap()
+        };
+        let mut checks = Vec::new();
+        check_omt_decode(&output("decode = \"cpu\"\n"), &mut checks);
+        assert!(checks.is_empty());
+        check_omt_decode(&output(""), &mut checks);
+        assert!(find(&checks, "omt output decode").detail.contains("software"));
     }
 
     // ---- ulimit ----

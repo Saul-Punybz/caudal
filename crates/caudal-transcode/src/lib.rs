@@ -26,6 +26,7 @@
 //!   switch between them cleanly.
 
 mod ffmpeg;
+pub mod hw;
 mod mkv;
 mod out;
 pub mod pipe;
@@ -39,6 +40,8 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use caudal_core::{Codec, Event, Registry, StartAt, Stream, Subscriber, TrackInfo, TrackKind};
 use tokio::sync::broadcast::error::RecvError;
+
+pub use hw::Hw;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rendition {
@@ -68,6 +71,9 @@ pub struct TranscodeConfig {
     pub engine: Engine,
     /// ffmpeg binary for the `Ffmpeg` engine (and audio with `RustyH264`).
     pub ffmpeg: PathBuf,
+    /// Video encoder backend for the `Ffmpeg` engine (`[transcode] hw`);
+    /// checked with a test encode when a source starts, libx264 if it fails.
+    pub hw: Hw,
     pub buffer: caudal_core::BufferConfig,
 }
 
@@ -219,6 +225,7 @@ async fn run_source(registry: Arc<Registry>, stream: Arc<Stream>, ladder: Ladder
     tracing::info!(
         stream = %name,
         engine = ?cfg.engine,
+        hw = cfg.hw.as_str(),
         renditions = ?src.renditions.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
         "transcode started"
     );
@@ -282,6 +289,7 @@ mod reload_tests {
             }],
             engine: Engine::Ffmpeg,
             ffmpeg: "ffmpeg".into(),
+            hw: Hw::None,
             buffer: caudal_core::BufferConfig::default(),
         }
     }

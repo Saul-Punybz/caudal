@@ -116,6 +116,12 @@ impl VideoFormat {
         let f = f64::from(self.fps_num) / f64::from(self.fps_den.max(1));
         if f.is_finite() && (1.0..=240.0).contains(&f) { f } else { 30.0 }
     }
+
+    /// Nominal frame duration in nanoseconds, for the Matroska track's
+    /// DefaultDuration (ffmpeg's idea of the input frame rate).
+    fn frame_ns(&self) -> u64 {
+        (1e9 / self.fps()).round() as u64
+    }
 }
 
 /// One whole raw picture.
@@ -543,8 +549,13 @@ async fn session(
     for o in outs.lock().expect("poisoned").iter_mut() {
         o.set_fps(fmt.fps());
     }
-    let mut tracks =
-        vec![MkvTrack::RawVideo { id: VIDEO_IN, width: fmt.width, height: fmt.height, fourcc: fmt.layout.fourcc() }];
+    let mut tracks = vec![MkvTrack::RawVideo {
+        id: VIDEO_IN,
+        width: fmt.width,
+        height: fmt.height,
+        fourcc: fmt.layout.fourcc(),
+        frame_ns: fmt.frame_ns(),
+    }];
     if let Some((sample_rate, channels)) = formats.audio {
         tracks.push(MkvTrack::PcmF32 { id: AUDIO_IN, sample_rate, channels });
     }

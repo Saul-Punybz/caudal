@@ -221,65 +221,119 @@ fn base_validation(alg: Algorithm) -> Validation {
     validation
 }
 
-/// A stream event delivered to webhook endpoints, signed per the Standard
+/// A server event delivered to webhook endpoints, signed per the Standard
 /// Webhooks spec (`webhook-id`, `webhook-timestamp`, `webhook-signature`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HookEvent {
-    StreamStarted { stream: String },
-    StreamEnded { stream: String },
+/// The JSON body is [`event_body`]; `docs/WEBHOOKS.md` lists every event.
+pub use caudal_core::ServerEvent as HookEvent;
+pub use hooks_delivery::event_body;
+
+/// What an endpoint gets when it names no `events`: the two events Caudal
+/// always sent, so an existing receiver sees nothing new.
+pub const DEFAULT_EVENTS: [&str; 2] = ["stream.started", "stream.ended"];
+
+/// Whether `name` matches one of `patterns`: an exact event name, a
+/// `prefix.*` group (`push.*`) or `*`. No patterns: [`DEFAULT_EVENTS`].
+pub fn event_matches(patterns: &[String], name: &str) -> bool {
+    if patterns.is_empty() {
+        return DEFAULT_EVENTS.contains(&name);
+    }
+    patterns.iter().any(|p| {
+        p == "*"
+            || p == name
+            || p.strip_suffix(".*").is_some_and(|g| name.strip_prefix(g).is_some_and(|rest| rest.starts_with('.')))
+    })
 }
 
+/// Checks an `events` list: every entry an event name, a group of them
+/// (`push.*`) or `*`.
+pub fn validate_event_patterns(patterns: &[String]) -> Result<(), String> {
+    for p in patterns {
+        let known = p == "*"
+            || caudal_core::EVENT_NAMES.contains(&p.as_str())
+            || p.strip_suffix(".*")
+                .is_some_and(|g| caudal_core::EVENT_NAMES.iter().any(|n| n.split('.').next() == Some(g)));
+        if !known {
+            return Err(format!("unknown webhook event {p:?} (see docs/WEBHOOKS.md)"));
+        }
+    }
+    Ok(())
+}
+
+/// One webhook receiver and the events it wants.
 #[derive(Clone)]
-pub struct HooksConfig {
-    pub urls: Vec<String>,
+pub struct HookEndpoint {
+    pub url: String,
     /// Standard Webhooks secret (`whsec_...`).
     pub secret: String,
+    /// Patterns for [`event_matches`]; empty: [`DEFAULT_EVENTS`].
+    pub events: Vec<String>,
 }
 
-/// Hand-written so `{:?}` never prints `secret` or `urls` in full.
-impl std::fmt::Debug for HooksConfig {
+/// Hand-written so `{:?}` never prints `secret` or the URL in full.
+impl std::fmt::Debug for HookEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HooksConfig")
-            .field("urls", &self.urls.iter().map(|u| caudal_core::net::redact_url_host(u)).collect::<Vec<_>>())
+        f.debug_struct("HookEndpoint")
+            .field("url", &caudal_core::net::redact_url_host(&self.url))
             .field("secret", &"****")
+            .field("events", &self.events)
             .finish()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HooksConfig {
+    pub endpoints: Vec<HookEndpoint>,
+}
+
+impl HooksConfig {
+    /// Every URL signed with one secret, all getting `events`.
+    pub fn new(urls: Vec<String>, secret: &str, events: Vec<String>) -> Self {
+        let endpoints = urls
+            .into_iter()
+            .map(|url| HookEndpoint { url, secret: secret.to_owned(), events: events.clone() })
+            .collect();
+        Self { endpoints }
     }
 }
 
 /// Fire-and-forget delivery with retries; never blocks ingest.
 #[derive(Clone)]
 pub struct Hooks {
-    inner: Arc<Option<hooks_delivery::HooksInner>>,
+    inner: Arc<Vec<hooks_delivery::EndpointInner>>,
+    http: reqwest::Client,
 }
 
 impl Hooks {
     pub fn new(cfg: Option<HooksConfig>) -> Self {
-        let inner = cfg.and_then(|cfg| match hooks_delivery::HooksInner::build(&cfg.secret) {
-            Ok(webhook) => Some(hooks_delivery::HooksInner {
-                urls: cfg.urls,
-                webhook,
-                http: hooks_delivery::HooksInner::http_client(),
-            }),
-            Err(err) => {
-                tracing::warn!(error = %err, "invalid webhook secret; hooks disabled");
-                None
-            }
-        });
-        Self { inner: Arc::new(inner) }
+        let inner = cfg
+            .map(|c| c.endpoints)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|e| match hooks_delivery::build(&e.secret) {
+                Ok(webhook) => Some(hooks_delivery::EndpointInner { url: e.url, webhook, events: e.events }),
+                Err(err) => {
+                    let url = caudal_core::net::redact_url_host(&e.url);
+                    tracing::warn!(%url, error = %err, "invalid webhook secret; this endpoint is disabled");
+                    None
+                }
+            })
+            .collect();
+        Self { inner: Arc::new(inner), http: hooks_delivery::http_client() }
+    }
+
+    /// Whether any endpoint wants `name`.
+    pub fn wants(&self, name: &str) -> bool {
+        self.inner.iter().any(|e| event_matches(&e.events, name))
     }
 
     pub fn emit(&self, event: HookEvent) {
-        if self.inner.is_none() {
+        if !self.wants(event.name()) {
             return;
         }
-        let inner = Arc::clone(&self.inner);
+        let (inner, http) = (Arc::clone(&self.inner), self.http.clone());
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                handle.spawn(async move {
-                    if let Some(inner) = inner.as_ref() {
-                        hooks_delivery::deliver_all(inner, event).await;
-                    }
-                });
+                handle.spawn(async move { hooks_delivery::deliver_all(&inner, &http, &event).await });
             }
             Err(_) => {
                 tracing::warn!("no tokio runtime available; dropping webhook event");
@@ -463,6 +517,40 @@ mod tests {
         let hooks = Hooks::new(None);
         // Must not panic and must not block; nothing to assert beyond that.
         hooks.emit(HookEvent::StreamStarted { stream: "live-main".to_string() });
+    }
+
+    #[test]
+    fn event_filters() {
+        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(event_matches(&[], "stream.started") && event_matches(&[], "stream.ended"));
+        assert!(!event_matches(&[], "viewer.ended"), "the default is the two original events");
+        assert!(event_matches(&p(&["*"]), "viewer.ended"));
+        assert!(event_matches(&p(&["push.*"]), "push.failed"));
+        assert!(!event_matches(&p(&["push.*"]), "pull.failed"));
+        assert!(!event_matches(&p(&["stream.*"]), "streamx.y"));
+        assert!(event_matches(&p(&["recording.ended", "viewer.ended"]), "viewer.ended"));
+        assert!(!event_matches(&p(&["recording.ended"]), "recording.started"));
+
+        assert!(validate_event_patterns(&p(&["*", "push.*", "viewer.ended", "health.*"])).is_ok());
+        for bad in ["viewer.end", "nope.*", "", "push"] {
+            assert!(validate_event_patterns(&p(&[bad])).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn hooks_only_want_what_an_endpoint_asked_for() {
+        let secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+        let mut cfg = HooksConfig::new(vec!["http://127.0.0.1:9/a".into()], secret, Vec::new());
+        cfg.endpoints.push(HookEndpoint {
+            url: "http://127.0.0.1:9/b".into(),
+            secret: secret.into(),
+            events: vec!["recording.*".into()],
+        });
+        let hooks = Hooks::new(Some(cfg));
+        assert!(hooks.wants("stream.started") && hooks.wants("recording.ended"));
+        assert!(!hooks.wants("viewer.started"));
+        let bad = Hooks::new(Some(HooksConfig::new(vec!["http://x/".into()], "not-a-secret", vec!["*".into()])));
+        assert!(!bad.wants("stream.started"), "a bad secret disables the endpoint");
     }
 
     fn general_purpose_b64(value: &serde_json::Value) -> String {

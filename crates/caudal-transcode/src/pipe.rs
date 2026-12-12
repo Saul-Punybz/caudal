@@ -180,9 +180,12 @@ pub async fn read_ts_outputs(
                     d.ts.feed(pkt);
                 }
             } else if pid >= START_PID {
-                let idx = usize::from(pid - START_PID) / per;
+                let (idx, own) = rung_pid(pid, per);
                 if let Some(d) = demux.get_mut(idx) {
-                    d.ts.feed(pkt);
+                    let mut p: [u8; TS_PACKET] = pkt.try_into().expect("188 bytes");
+                    p[1] = (p[1] & 0xE0) | (own >> 8) as u8;
+                    p[2] = own as u8;
+                    d.ts.feed(&p);
                 }
             }
             pos += TS_PACKET;
@@ -224,6 +227,31 @@ pub async fn read_ts_outputs(
                 }
             }
         }
+    }
+}
+
+/// The rung an output PID (`>= START_PID`) belongs to, and the PID its
+/// demuxer reads it on: the first rung's (`START_PID + k`). The PMT lists
+/// every rung and `TsDemux` keeps only the first video and audio PID it
+/// lists, so a rung past the first, on its own PIDs, would be ignored and
+/// never publish.
+fn rung_pid(pid: u16, per: usize) -> (usize, u16) {
+    let k = usize::from(pid - START_PID);
+    (k / per, START_PID + (k % per) as u16)
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn every_rung_is_read_on_the_first_rungs_pids() {
+        // v0 a0 v1 a1 v2 a2
+        let got: Vec<_> = (0..6).map(|k| rung_pid(START_PID + k, 2)).collect();
+        assert_eq!(got, [(0, 0x100), (0, 0x101), (1, 0x100), (1, 0x101), (2, 0x100), (2, 0x101)]);
+        // Video only: v0 v1 v2
+        let got: Vec<_> = (0..3).map(|k| rung_pid(START_PID + k, 1)).collect();
+        assert_eq!(got, [(0, 0x100), (1, 0x100), (2, 0x100)]);
     }
 }
 

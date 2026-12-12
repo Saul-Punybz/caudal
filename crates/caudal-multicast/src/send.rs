@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use caudal_core::{Event, Registry, StartAt, Stream};
+use caudal_core::{Direction, Event, LinkEvents, Registry, StartAt, Stream};
 use caudal_ts::mux::TsMux;
 use tokio::net::UdpSocket;
 use tokio::sync::broadcast::error::RecvError;
@@ -34,6 +34,9 @@ struct Queued {
 }
 
 pub(crate) async fn run(target: MulticastTarget, registry: Arc<Registry>, status: Arc<OutputStatus>) {
+    let protocol = if target.format == Format::Rtp { "rtp" } else { "udp" };
+    let url = format!("{protocol}://{}", target.group);
+    let mut events = registry.link_events(Direction::Push, protocol, &target.stream, url);
     loop {
         status.set_waiting();
         let stream = match registry.get(&target.stream) {
@@ -43,7 +46,7 @@ pub(crate) async fn run(target: MulticastTarget, registry: Arc<Registry>, status
                 None => return, // the registry is gone: shutting down.
             },
         };
-        run_while_live(&target, &stream, &status).await;
+        run_while_live(&target, &stream, &status, &mut events).await;
     }
 }
 
@@ -68,18 +71,26 @@ async fn wait_for_publish(registry: &Arc<Registry>, name: &str) -> Option<Arc<St
     }
 }
 
-async fn run_while_live(target: &MulticastTarget, stream: &Arc<Stream>, status: &Arc<OutputStatus>) {
+async fn run_while_live(
+    target: &MulticastTarget,
+    stream: &Arc<Stream>,
+    status: &Arc<OutputStatus>,
+    events: &mut LinkEvents,
+) {
     while !stream.is_ended() {
         match crate::socket::open(target) {
             Ok(socket) => {
                 status.set_live();
                 tracing::info!(stream = %target.stream, group = %target.group, format = target.format.as_str(), "multicast output started");
+                events.up();
                 send_session(&socket, target, stream, status).await;
+                events.down(None, None);
                 tracing::info!(stream = %target.stream, group = %target.group, "multicast output stopped: stream ended");
                 return;
             }
             Err(err) => {
                 tracing::warn!(stream = %target.stream, group = %target.group, %err, "multicast socket failed; retrying");
+                events.fail(&err);
                 status.set_error(err.to_string());
                 tokio::time::sleep(OPEN_RETRY).await;
             }

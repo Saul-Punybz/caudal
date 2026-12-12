@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { WebRtcError, startWhip, type WebRtcSession } from '../webrtc';
 import { CopyRow } from '../components/CopyRow';
+import { useLang, useT } from '../i18n';
 
 type Status =
   | { kind: 'idle' }
@@ -25,6 +26,7 @@ export function Publish() {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [status, setStatus] = useState<Status>({ kind: 'idle' });
+  const t = useT();
 
   // Acquire the camera/mic once on mount so the preview and device pickers
   // have something real to show — no fake device list or placeholder frame.
@@ -94,7 +96,7 @@ export function Publish() {
       setStatus({ kind: 'live' });
     } catch (err) {
       if (err instanceof WebRtcError) {
-        const message = err.status === 401 ? 'token needed' : err.status === 403 ? 'token refused' : err.message;
+        const message = err.status === 401 ? t('token needed') : err.status === 403 ? t('token refused') : err.message;
         setStatus({ kind: 'error', message, status: err.status });
       } else {
         setStatus({ kind: 'error', message: (err as Error).message });
@@ -118,20 +120,20 @@ export function Publish() {
   return (
     <main className="mx-auto flex min-w-0 max-w-3xl flex-grow flex-col gap-5 overflow-y-auto p-6">
       <header>
-        <h1 className="display m-0 text-3xl leading-none">Publish</h1>
+        <h1 className="display m-0 text-3xl leading-none">{t('Publish')}</h1>
         <p className="mt-1 text-sm text-on-surface-variant">
-          Send your camera and mic to Caudal over WHIP (WebRTC).
+          {t('Send your camera and mic to Caudal over WHIP (WebRTC).')}
         </p>
       </header>
 
       <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-[#0b0d1b]">
-        <video ref={videoRef} autoPlay muted playsInline className="h-full w-full" aria-label="Camera preview" />
+        <video ref={videoRef} autoPlay muted playsInline className="h-full w-full" aria-label={t('Camera preview')} />
         {mediaError && (
           <div
             role="alert"
             className="absolute inset-0 flex items-center justify-center bg-black/70 p-4 text-center text-sm text-white"
           >
-            Couldn't open the camera/mic: {mediaError}
+            {t("Couldn't open the camera/mic: {error}", { error: mediaError })}
           </div>
         )}
       </div>
@@ -139,32 +141,32 @@ export function Publish() {
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <Field label="Camera">
           <select
-            aria-label="Camera"
+            aria-label={t('Camera')}
             value={videoDeviceId}
             disabled={live || connecting}
             onChange={(e) => void switchDevice('video', e.target.value)}
             className="h-12 w-full rounded-sm border border-outline bg-transparent px-3.5 text-sm text-on-surface outline-none disabled:opacity-50"
           >
-            {videoInputs.length === 0 && <option value="">No camera found</option>}
+            {videoInputs.length === 0 && <option value="">{t('No camera found')}</option>}
             {videoInputs.map((d) => (
               <option key={d.deviceId} value={d.deviceId}>
-                {d.label || `Camera ${d.deviceId.slice(0, 6)}`}
+                {d.label || t('Camera {id}', { id: d.deviceId.slice(0, 6) })}
               </option>
             ))}
           </select>
         </Field>
         <Field label="Microphone">
           <select
-            aria-label="Microphone"
+            aria-label={t('Microphone')}
             value={audioDeviceId}
             disabled={live || connecting}
             onChange={(e) => void switchDevice('audio', e.target.value)}
             className="h-12 w-full rounded-sm border border-outline bg-transparent px-3.5 text-sm text-on-surface outline-none disabled:opacity-50"
           >
-            {audioInputs.length === 0 && <option value="">No microphone found</option>}
+            {audioInputs.length === 0 && <option value="">{t('No microphone found')}</option>}
             {audioInputs.map((d) => (
               <option key={d.deviceId} value={d.deviceId}>
-                {d.label || `Microphone ${d.deviceId.slice(0, 6)}`}
+                {d.label || t('Microphone {id}', { id: d.deviceId.slice(0, 6) })}
               </option>
             ))}
           </select>
@@ -178,8 +180,8 @@ export function Publish() {
             value={streamName}
             disabled={live || connecting}
             onChange={(e) => setStreamName(e.target.value)}
-            placeholder="e.g. my-show"
-            aria-label="Stream name"
+            placeholder={t('e.g. my-show')}
+            aria-label={t('Stream name')}
             className="h-12 w-full rounded-sm border border-outline bg-transparent px-3.5 text-sm text-on-surface outline-none disabled:opacity-50"
           />
         </Field>
@@ -189,8 +191,8 @@ export function Publish() {
             value={token}
             disabled={live || connecting}
             onChange={(e) => setToken(e.target.value)}
-            placeholder="only if this stream needs one"
-            aria-label="Publish token"
+            placeholder={t('only if this stream needs one')}
+            aria-label={t('Publish token')}
             autoComplete="off"
             className="h-12 w-full rounded-sm border border-outline bg-transparent px-3.5 text-sm text-on-surface outline-none disabled:opacity-50"
           />
@@ -207,7 +209,7 @@ export function Publish() {
             disabled={!streamName.trim() || !previewStreamRef.current || connecting}
             className="state-layer h-12 rounded-full bg-primary px-6 text-sm font-semibold text-on-primary disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {connecting ? 'Connecting…' : 'Go live'}
+            {connecting ? t('Connecting…') : t('Go live')}
           </button>
         ) : (
           <button
@@ -215,7 +217,7 @@ export function Publish() {
             onClick={() => void stopLive()}
             className="state-layer h-12 rounded-full border border-outline px-6 text-sm font-semibold text-on-surface"
           >
-            Stop
+            {t('Stop')}
           </button>
         )}
 
@@ -226,7 +228,7 @@ export function Publish() {
             to={`/streams/${encodeURIComponent(publishedName)}`}
             className="state-layer flex items-center gap-1 rounded-full px-3 py-2 text-sm font-semibold text-primary no-underline"
           >
-            View {publishedName}
+            {t('View {name}', { name: publishedName })}
             <span className="ms text-lg" aria-hidden="true">
               arrow_forward
             </span>
@@ -246,6 +248,7 @@ function ObsHelper({ streamName, token }: { streamName: string; token: string })
   const name = streamName.trim();
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const whipUrl = name ? `${origin}/whip/${encodeURIComponent(name)}` : '';
+  const { lang, t } = useLang();
 
   return (
     <div className="flex flex-col gap-2 rounded-lg bg-surface-container-low p-4">
@@ -253,22 +256,31 @@ function ObsHelper({ streamName, token }: { streamName: string; token: string })
         <span className="ms text-lg" aria-hidden="true">
           videocam
         </span>
-        Copy for OBS (WHIP output, OBS 30+)
+        {t('Copy for OBS (WHIP output, OBS 30+)')}
       </div>
       <p className="m-0 text-xs text-on-surface-variant">
-        In OBS: Settings → Stream → Service: <span className="font-semibold">WHIP</span>. Paste the server URL and, if this
-        stream needs one, the bearer token below.
+        {lang === 'es' ? (
+          <>
+            En OBS: Ajustes → Emisión → Servicio: <span className="font-semibold">WHIP</span>. Pega la URL del servidor y,
+            si esta transmisión lo necesita, el token de portador de abajo.
+          </>
+        ) : (
+          <>
+            In OBS: Settings → Stream → Service: <span className="font-semibold">WHIP</span>. Paste the server URL and, if
+            this stream needs one, the bearer token below.
+          </>
+        )}
       </p>
       <CopyRow
         icon="dns"
-        label="Server"
-        url={whipUrl || 'set a stream name above first'}
+        label={t('Server')}
+        url={whipUrl || t('set a stream name above first')}
         disabled={!whipUrl}
       />
       <CopyRow
         icon="key"
-        label="Bearer Token"
-        url={token.trim() || 'no token set for this stream'}
+        label={t('Bearer Token')}
+        url={token.trim() || t('no token set for this stream')}
         disabled={!token.trim()}
       />
     </div>
@@ -276,24 +288,26 @@ function ObsHelper({ streamName, token }: { streamName: string; token: string })
 }
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
+  const t = useT();
   return (
     <label className="flex flex-col gap-1.5 text-sm">
-      <span className="font-medium text-on-surface-variant">{label}</span>
+      <span className="font-medium text-on-surface-variant">{t(label)}</span>
       {children}
     </label>
   );
 }
 
 function StatusLine({ status }: { status: Status }) {
+  const t = useT();
   if (status.kind === 'idle') return null;
   const icon = status.kind === 'live' ? 'radio_button_checked' : status.kind === 'error' ? 'error' : 'sync';
   const color = status.kind === 'live' ? 'text-primary' : status.kind === 'error' ? 'text-error' : 'text-on-surface-variant';
   const text =
     status.kind === 'connecting'
-      ? 'Connecting…'
+      ? t('Connecting…')
       : status.kind === 'live'
-        ? 'Live'
-        : `Error${status.status ? ` (${status.status})` : ''}: ${status.message}`;
+        ? t('Live')
+        : `${t('Error')}${status.status ? ` (${status.status})` : ''}: ${status.message}`;
   return (
     <span role="status" aria-live="polite" className={`flex items-center gap-1.5 text-sm font-medium ${color}`}>
       <span className={`ms ms-fill text-lg ${status.kind === 'connecting' ? 'animate-spin' : ''}`} aria-hidden="true">

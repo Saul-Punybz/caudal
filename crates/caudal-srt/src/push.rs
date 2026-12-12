@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use caudal_core::{Event, Registry, StartAt, Stream};
+use caudal_core::{Direction, Event, LinkEvents, Registry, StartAt, Stream};
 use rsrt::{SrtOptions, SrtSocket};
 use tokio::sync::broadcast::error::RecvError;
 
@@ -23,6 +23,8 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// to `push.url` until the stream ends, then waits for the next publish.
 /// Ends only when its task is dropped (the listener shutting down).
 pub(crate) async fn run(push: SrtPush, registry: Arc<Registry>) {
+    let shown = caudal_core::net::redact_url(&push.url);
+    let mut events = registry.link_events(Direction::Push, "srt", &push.stream, shown);
     loop {
         let stream = match registry.get(&push.stream) {
             Some(s) if !s.is_ended() => s,
@@ -31,7 +33,7 @@ pub(crate) async fn run(push: SrtPush, registry: Arc<Registry>) {
                 None => continue,
             },
         };
-        send_until_ended(&push, &stream).await;
+        send_until_ended(&push, &stream, &mut events).await;
     }
 }
 
@@ -59,21 +61,26 @@ async fn wait_for_publish(registry: &Arc<Registry>, name: &str) -> Option<Arc<St
 /// Connects to `push.url` and sends `stream` as MPEG-TS until it ends,
 /// reconnecting on failure with exponential backoff (capped at
 /// [`BACKOFF_MAX`], reset once a session actually sends data).
-async fn send_until_ended(push: &SrtPush, stream: &Arc<Stream>) {
+async fn send_until_ended(push: &SrtPush, stream: &Arc<Stream>, events: &mut LinkEvents) {
     let mut backoff = BACKOFF_MIN;
     while !stream.is_ended() {
         match connect(&push.url).await {
             Ok(socket) => {
                 tracing::info!(url = %caudal_core::net::redact_url(&push.url), stream = %push.stream, "srt push connected");
-                let sent_any = run_push_session(socket, stream).await;
+                events.up();
+                let sent = run_push_session(socket, stream).await;
+                let sent_any = sent > 0;
                 if stream.is_ended() {
+                    events.down(Some(sent), None);
                     return;
                 }
+                events.down(Some(sent), Some("connection to the target ended".into()));
                 tracing::info!(url = %caudal_core::net::redact_url(&push.url), stream = %push.stream, "srt push connection ended; reconnecting");
                 backoff = if sent_any { BACKOFF_MIN } else { (backoff * 2).min(BACKOFF_MAX) };
             }
             Err(err) => {
                 tracing::warn!(url = %caudal_core::net::redact_url(&push.url), stream = %push.stream, %err, "srt push connect failed");
+                events.fail(&err);
                 backoff = (backoff * 2).min(BACKOFF_MAX);
             }
         }
@@ -82,16 +89,16 @@ async fn send_until_ended(push: &SrtPush, stream: &Arc<Stream>) {
 }
 
 /// Sends `stream` over an established caller `socket` until it ends or the
-/// connection fails. Returns whether any bytes were sent, so the caller can
-/// tell a real network hiccup from an instantly-failing destination.
-async fn run_push_session(socket: SrtSocket, stream: &Arc<Stream>) -> bool {
+/// connection fails. Returns the bytes sent, so the caller can tell a real
+/// network hiccup (some) from an instantly-failing destination (none).
+async fn run_push_session(socket: SrtSocket, stream: &Arc<Stream>) -> u64 {
     // Not counted as a viewer: this is an outbound relay, not our own
     // audience.
     let mut sub = stream.subscribe_internal(StartAt::LiveEdge);
     let mut tracks = sub.tracks();
     let mut mux = TsMux::new();
     mux.set_tracks(&tracks);
-    let mut sent_any = false;
+    let mut sent = 0u64;
     loop {
         match sub.recv().await {
             Event::TracksChanged => {
@@ -105,7 +112,7 @@ async fn run_push_session(socket: SrtSocket, stream: &Arc<Stream>) -> bool {
             }
             Event::Lagged { .. } => {}
             Event::Cue(cue) => mux.push_cue(&cue),
-            Event::End => return sent_any,
+            Event::End => return sent,
         }
         let out = mux.take_output();
         if out.is_empty() {
@@ -113,9 +120,9 @@ async fn run_push_session(socket: SrtSocket, stream: &Arc<Stream>) -> bool {
         }
         for chunk in out.chunks(CHUNK_BYTES) {
             if socket.send(chunk).await.is_err() {
-                return sent_any;
+                return sent;
             }
-            sent_any = true;
+            sent += chunk.len() as u64;
         }
     }
 }

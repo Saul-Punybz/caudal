@@ -537,6 +537,14 @@ fn handle_transition(shared: &Shared, stream: &str, kind: RuleKind, transition: 
     }
     drop(events);
 
+    // Also a `health.alert` / `health.resolved` for `[hooks]`.
+    shared.registry.notify(caudal_core::ServerEvent::Health {
+        resolved: event == "resolved",
+        rule: kind.as_str(),
+        stream: stream.to_owned(),
+        value,
+        threshold,
+    });
     shared.delivery.send(payload);
 }
 

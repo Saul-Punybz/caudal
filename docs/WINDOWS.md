@@ -8,7 +8,41 @@ the real binary (UDP in, LL-HLS out), and keeps `caudal.exe` as the
 Tested: GitHub's `windows-latest` runner (Windows Server). **Not tested
 yet:** a Windows 10 desktop, running as a service, multicast on Windows.
 
-## Install
+## Installer
+
+`Caudal-Setup-<version>.exe` (the `caudal-windows-installer` artifact of a
+Windows CI run, built from `deploy/windows/caudal.iss` with Inno Setup 6)
+needs administrator rights and does the steps below for you:
+
+- `caudal.exe` in `C:\Program Files\Caudal`; the configuration in
+  `C:\ProgramData\Caudal\caudal.toml` (users can edit it; the installer
+  writes it only if it isn't there, with `[transcode] ffmpeg` set when it
+  finds ffmpeg on `PATH`, from winget's Gyan build or in `C:\ffmpeg`), and
+  logs in `C:\ProgramData\Caudal\logs\caudal.log` (the previous run's in
+  `caudal.previous.log`).
+- By default Caudal runs in the background with no window and starts when
+  the installing user signs in (a scheduled task named `Caudal`).
+- A desktop shortcut **Caudal** that opens the dashboard
+  (`http://127.0.0.1:8080/`), starting Caudal first if it isn't running.
+- Start menu > Caudal: **Stop Caudal** (a clean Ctrl-C, as in a console;
+  forced only after 10 s), **Restart Caudal** (after editing the
+  configuration), **Edit configuration**, **Logs**, **Caudal in a console
+  window** (the log on screen; stop the background one first) and
+  **Uninstall**.
+- A firewall rule, `Caudal (installer)`, for the installed `caudal.exe`.
+
+Upgrading runs the same installer: it stops Caudal, replaces the program and
+keeps the configuration. Tested on Windows 11 (install, background start,
+desktop shortcut with Caudal stopped, Stop, Restart).
+
+Build it locally (Inno Setup 6 installed, `caudal.exe` built):
+
+```powershell
+iscc /DAppVersion=0.1.0 /DCaudalExe=..\..\target\release\caudal.exe deploy\windows\caudal.iss
+# -> target\installer\Caudal-Setup-0.1.0.exe
+```
+
+## Install by hand
 
 1. Put `caudal.exe` in a folder of its own, e.g. `C:\Caudal\`, with a
    `caudal.toml` next to it (start from `caudal.example.toml`).

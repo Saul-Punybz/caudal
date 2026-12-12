@@ -267,26 +267,73 @@ fn apply_access(access: &Arc<caudal_access::Checker>, section: &config::AccessSe
     access.reload(&section.to_access_config().expect("validated"))
 }
 
-/// Sends a webhook for every stream that starts or ends, until aborted.
-fn spawn_hooks(registry: &Arc<Registry>, hooks: caudal_auth::Hooks) -> tokio::task::JoinHandle<()> {
-    let mut started = registry.subscribe_publishes();
-    let mut ended = registry.subscribe_ends();
+/// How often `stream.bandwidth` samples each stream's incoming bytes.
+const BANDWIDTH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Sends a webhook for every server event an endpoint asked for (see
+/// `caudal_core::events`), plus `stream.bandwidth` from sampling the
+/// streams' incoming bytes, until aborted.
+fn spawn_hooks(
+    registry: &Arc<Registry>,
+    hooks: caudal_auth::Hooks,
+    bandwidth_kbps: Option<u64>,
+) -> tokio::task::JoinHandle<()> {
+    let mut events = registry.subscribe_events();
+    let registry = registry.clone();
+    let threshold = bandwidth_kbps.filter(|_| hooks.wants("stream.bandwidth"));
     tokio::spawn(async move {
+        let mut tick = tokio::time::interval(BANDWIDTH_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut bandwidth = Bandwidth::default();
         loop {
             tokio::select! {
-                s = started.recv() => match s {
-                    Ok(s) => hooks.emit(caudal_auth::HookEvent::StreamStarted { stream: s.name().to_owned() }),
+                ev = events.recv() => match ev {
+                    Ok(ev) => hooks.emit(ev),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => tracing::warn!(missed = n, "webhooks lagged"),
                     Err(_) => return,
                 },
-                e = ended.recv() => match e {
-                    Ok(name) => hooks.emit(caudal_auth::HookEvent::StreamEnded { stream: name.to_string() }),
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => tracing::warn!(missed = n, "webhooks lagged"),
-                    Err(_) => return,
-                },
+                _ = tick.tick(), if threshold.is_some() => {
+                    let streams = registry.list().iter().map(|s| (s.name().to_owned(), s.stats().bytes_in)).collect();
+                    for ev in bandwidth.sample(streams, BANDWIDTH_EVERY, threshold.unwrap_or(u64::MAX)) {
+                        hooks.emit(ev);
+                    }
+                }
             }
         }
     })
+}
+
+/// `stream.bandwidth`: once when a stream's bitrate goes over the
+/// threshold, again only after it has dropped back under it.
+#[derive(Default)]
+struct Bandwidth {
+    /// Stream → (incoming bytes at the last sample, over the threshold).
+    last: std::collections::HashMap<String, (u64, bool)>,
+}
+
+impl Bandwidth {
+    fn sample(
+        &mut self,
+        streams: Vec<(String, u64)>,
+        every: std::time::Duration,
+        threshold_kbps: u64,
+    ) -> Vec<caudal_core::ServerEvent> {
+        let mut out = Vec::new();
+        let mut next = std::collections::HashMap::with_capacity(streams.len());
+        for (stream, bytes) in streams {
+            let (prev, mut over) = self.last.get(&stream).copied().unwrap_or((bytes, false));
+            // A republish under the same name starts its count again.
+            let delta = if bytes >= prev { bytes - prev } else { bytes };
+            let kbps = delta * 8 / every.as_millis().max(1) as u64;
+            if kbps > threshold_kbps && !over {
+                out.push(caudal_core::ServerEvent::StreamBandwidth { stream: stream.clone(), kbps, threshold_kbps });
+            }
+            over = kbps > threshold_kbps;
+            next.insert(stream, (bytes, over));
+        }
+        self.last = next;
+        out
+    }
 }
 
 /// Applies `[hooks]`: aborts the previous forwarder (if any) and starts a
@@ -300,8 +347,30 @@ fn apply_hooks(
         old.abort();
     }
     if let Some(hooks) = section.to_hooks_config().expect("validated") {
-        *task.lock() = Some(spawn_hooks(registry, caudal_auth::Hooks::new(Some(hooks))));
+        *task.lock() = Some(spawn_hooks(registry, caudal_auth::Hooks::new(Some(hooks)), section.bandwidth_kbps));
     }
+}
+
+/// Reports every failover switch as a `failover.switched` event.
+fn spawn_failover_events(registry: &Arc<Registry>, failover: &caudal_failover::FailoverHandle) {
+    let mut switches = failover.subscribe_switches();
+    let registry = registry.clone();
+    tokio::spawn(async move {
+        loop {
+            match switches.recv().await {
+                Ok(ev) => registry.notify(caudal_core::ServerEvent::FailoverSwitched {
+                    stream: ev.stream,
+                    from: ev.from,
+                    to: ev.to,
+                    reason: ev.reason,
+                }),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(missed = n, "failover events lagged");
+                }
+                Err(_) => return,
+            }
+        }
+    });
 }
 
 /// The RTMP listener task, restarted whole when `[rtmp]`'s `bind`, `app` or
@@ -579,6 +648,7 @@ impl Supervisor {
             },
         );
         let failover_router = caudal_failover::router(failover.clone());
+        spawn_failover_events(&registry, &failover);
 
         let supervisor = Arc::new(Supervisor {
             registry,
@@ -632,6 +702,11 @@ impl Supervisor {
     /// The on-demand pulls (`GET /api/v1/pulls` states).
     pub fn on_demand(&self) -> &Arc<crate::on_demand::OnDemand> {
         &self.on_demand
+    }
+
+    /// The OMT pulls and outputs (`GET /api/v1/omt/outputs` status).
+    pub fn omt(&self) -> &Arc<crate::omt::OmtRuntime> {
+        &self.omt
     }
 
     /// `[[push.auto]]` rules with the pushes each runs now.
@@ -750,6 +825,8 @@ impl Supervisor {
                 }
             }
         }
+        // A new `[hooks]` forwarder subscribes before `config.reloaded` is
+        // sent below, so the reload that turned the event on reports it.
         if old.hooks != new_cfg.hooks {
             apply_hooks(&self.registry, &self.hooks_task, &new_cfg.hooks);
             report.applied.push("hooks".into());
@@ -832,6 +909,11 @@ impl Supervisor {
         }
 
         *current = new_cfg;
+        self.registry.notify(caudal_core::ServerEvent::ConfigReloaded {
+            applied: report.applied.clone(),
+            restarted: report.restarted.clone(),
+            requires_restart: report.requires_restart.clone(),
+        });
         Ok(report)
     }
 }
@@ -976,6 +1058,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bandwidth_fires_once_per_crossing() {
+        let every = std::time::Duration::from_secs(5);
+        let mut b = Bandwidth::default();
+        let s = |bytes: u64| vec![("cam".to_owned(), bytes)];
+        // 1000 kbps over 5 s = 625_000 bytes.
+        assert!(b.sample(s(0), every, 1000).is_empty(), "first sample is the baseline");
+        assert!(b.sample(s(600_000), every, 1000).is_empty(), "960 kbps: under");
+        let ev = b.sample(s(600_000 + 1_250_000), every, 1000);
+        assert_eq!(
+            ev,
+            vec![caudal_core::ServerEvent::StreamBandwidth { stream: "cam".into(), kbps: 2000, threshold_kbps: 1000 }]
+        );
+        assert!(b.sample(s(1_850_000 + 1_250_000), every, 1000).is_empty(), "still over: no repeat");
+        assert!(b.sample(s(3_100_000), every, 1000).is_empty(), "back under re-arms");
+        assert_eq!(b.sample(s(3_100_000 + 1_250_000), every, 1000).len(), 1);
     }
 
     #[tokio::test]

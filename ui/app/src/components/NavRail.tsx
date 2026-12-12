@@ -1,5 +1,7 @@
 import { NavLink } from 'react-router-dom';
 import { useAuth } from '../auth';
+import { useT } from '../i18n';
+import { LangToggle } from './LangToggle';
 
 interface RailLinkProps {
   to: string;
@@ -8,6 +10,7 @@ interface RailLinkProps {
 }
 
 function RailLink({ to, icon, label }: RailLinkProps) {
+  const t = useT();
   return (
     <NavLink
       to={to}
@@ -26,20 +29,22 @@ function RailLink({ to, icon, label }: RailLinkProps) {
               {icon}
             </span>
           </span>
-          {label}
+          {t(label)}
         </>
       )}
     </NavLink>
   );
 }
 
-function RailPlaceholder({ icon, label }: { icon: string; label: string }) {
+function RailPlaceholder({ icon, label: en }: { icon: string; label: string }) {
+  const t = useT();
+  const label = t(en);
   return (
     <button
       type="button"
       disabled
-      aria-label={`${label} (coming soon)`}
-      title={`${label} — coming soon`}
+      aria-label={t('{label} (coming soon)', { label })}
+      title={t('{label} — coming soon', { label })}
       className="flex cursor-not-allowed flex-col items-center gap-1 rounded-lg border-0 bg-transparent py-1 text-xs font-medium text-on-surface-variant opacity-40"
       style={{ minHeight: 44, minWidth: 44 }}
     >
@@ -61,13 +66,14 @@ function RailPlaceholder({ icon, label }: { icon: string; label: string }) {
 /** Shown only when an admin is signed in; the tooltip names who. */
 function SignOut() {
   const { state, signOut } = useAuth();
+  const t = useT();
   if (state.status !== 'signed-in') return null;
   return (
     <button
       type="button"
       onClick={() => void signOut()}
-      aria-label={`Sign out ${state.user}`}
-      title={`Signed in as ${state.user}`}
+      aria-label={t('Sign out {user}', { user: state.user })}
+      title={t('Signed in as {user}', { user: state.user })}
       className="state-layer flex flex-col items-center gap-1 rounded-lg border-0 bg-transparent py-1 text-xs font-medium text-on-surface-variant"
       style={{ minHeight: 44, minWidth: 44 }}
     >
@@ -76,15 +82,16 @@ function SignOut() {
           logout
         </span>
       </span>
-      Sign out
+      {t('Sign out')}
     </button>
   );
 }
 
 export function NavRail() {
+  const t = useT();
   return (
     <nav
-      aria-label="Main"
+      aria-label={t('Main')}
       className="flex w-[88px] flex-shrink-0 flex-col items-center gap-3 bg-surface py-5"
     >
       <div
@@ -111,6 +118,7 @@ export function NavRail() {
       <RailPlaceholder icon="terminal" label="Logs" />
       <RailPlaceholder icon="key" label="Keys" />
       <div className="flex-grow" />
+      <LangToggle />
       <RailPlaceholder icon="settings" label="Settings" />
       <SignOut />
     </nav>

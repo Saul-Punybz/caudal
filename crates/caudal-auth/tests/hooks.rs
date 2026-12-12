@@ -47,7 +47,7 @@ async fn spawn_capture_server() -> (String, CaptureState) {
 async fn webhook_is_signed_and_shaped_per_spec() {
     let secret = make_secret();
     let (url, state) = spawn_capture_server().await;
-    let hooks = Hooks::new(Some(HooksConfig { urls: vec![url], secret: secret.clone() }));
+    let hooks = Hooks::new(Some(HooksConfig::new(vec![url], &secret, Vec::new())));
 
     hooks.emit(HookEvent::StreamStarted { stream: "live-main".to_string() });
 
@@ -100,9 +100,9 @@ async fn retries_on_5xx_until_success() {
     let secret = make_secret();
     // Fails twice (500, 500) then succeeds on the 3rd attempt.
     let (url, state) = spawn_flaky_server(2).await;
-    let hooks = Hooks::new(Some(HooksConfig { urls: vec![url], secret }));
+    let hooks = Hooks::new(Some(HooksConfig::new(vec![url], &secret, Vec::new())));
 
-    hooks.emit(HookEvent::StreamEnded { stream: "live-main".to_string() });
+    hooks.emit(HookEvent::StreamEnded { stream: "live-main".to_string(), duration_secs: 1, bytes_in: 0 });
 
     tokio::time::timeout(Duration::from_secs(30), state.notify.notified()).await.expect("delivery never succeeded");
 
@@ -135,7 +135,7 @@ async fn spawn_status_server(status: StatusCode) -> (String, AlwaysStatus) {
 async fn client_error_is_not_retried() {
     let secret = make_secret();
     let (url, state) = spawn_status_server(StatusCode::BAD_REQUEST).await;
-    let hooks = Hooks::new(Some(HooksConfig { urls: vec![url], secret }));
+    let hooks = Hooks::new(Some(HooksConfig::new(vec![url], &secret, Vec::new())));
 
     hooks.emit(HookEvent::StreamStarted { stream: "live-main".to_string() });
 

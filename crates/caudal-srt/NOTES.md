@@ -128,11 +128,14 @@ publish pipeline every ingest test already uses), its stdin hitting EOF
 (`ffmpeg` finishing a finite `-t N` encode) does **not** make it send an SRT
 shutdown or otherwise close the connection — it just stops sending data and
 busy-loops (the same behavior the module doc already calls out for the
-receive side). So Caudal's own `data_idle_timeout` (3 s, see `lib.rs`) is
-what eventually ends the stream, not a graceful peer close, and a test that
-waits for `registry.get(name).is_none()` after a finite-duration source
-still has to budget for that idle timeout *plus* however long the pipeline
-takes to actually stop sending. The pull/push integration tests instead use
+receive side). Its SRT keepalives keep the connection up, so such a stream
+ends only once the process is killed and the listener's 5 s peer-idle
+timer (`PEER_IDLE` in `lib.rs`, libsrt's SRTO_PEERIDLETIMEO default; any
+packet counts) fires, not on a graceful peer close; a test that waits for
+`registry.get(name).is_none()` has to budget for that. (A 3 s data-only
+`data_idle_timeout` was tried for this and removed: it is listener-wide, so
+it cut every `play/...` viewer 3 s in, viewers sending no data, and it
+dropped publishers whose own source stalled for a few seconds.) The pull/push integration tests instead use
 a fixed real-time capture window and hard-kill both ends (the documented
 `Pipeline`/`Guarded` process-group pattern), which can truncate the last
 video access unit mid-frame — expected for a live-capture cutoff, not a

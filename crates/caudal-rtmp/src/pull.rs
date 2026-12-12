@@ -16,7 +16,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use caudal_core::{BufferConfig, PublishError, Registry};
+use caudal_core::{BufferConfig, Direction, LinkEvents, PublishError, Registry};
 use parking_lot::Mutex;
 
 use crate::client::{PlayEvent, RtmpClient};
@@ -41,6 +41,10 @@ pub fn parse_url(url: &str) -> Result<ParsedUrl, String> {
     parse_target_url(url).map_err(|e| format!("{:?}: {e}", redact_url(url)))
 }
 
+fn parsed_protocol(url: &str) -> &'static str {
+    if url.starts_with("rtmps://") { "rtmps" } else { "rtmp" }
+}
+
 enum Outcome {
     /// Media flowed, then stopped.
     Flowed,
@@ -58,6 +62,7 @@ fn handle(
     buffer: BufferConfig,
     ingest: &mut Option<FlvIngest>,
     fps: &mut Option<f64>,
+    events: &mut LinkEvents,
 ) -> Option<Outcome> {
     let media = matches!(ev, PlayEvent::Video { .. } | PlayEvent::Audio { .. });
     if media && ingest.is_none() {
@@ -69,9 +74,11 @@ fn handle(
                     i.set_fps(f);
                 }
                 *ingest = Some(i);
+                events.up();
             }
             Err(PublishError::Busy(_)) => {
                 tracing::warn!(stream = %pull.stream, "rtmp pull: stream already has a publisher; retrying");
+                events.fail("the stream already has a publisher");
                 return Some(Outcome::Failed);
             }
             Err(PublishError::InvalidName) => {
@@ -100,6 +107,7 @@ fn handle(
         }
         PlayEvent::Refused(reason) => {
             tracing::warn!(stream = %pull.stream, url = %redact_url(&pull.url), %reason, "rtmp pull: play refused");
+            events.fail(format!("play refused: {reason}"));
             return Some(if ingest.is_some() { Outcome::Flowed } else { Outcome::Failed });
         }
     }
@@ -108,18 +116,25 @@ fn handle(
 
 /// One connection: connect, play, publish on the first media, feed until
 /// it stops.
-async fn session(parsed: &ParsedUrl, pull: &RtmpPull, registry: &Arc<Registry>, buffer: BufferConfig) -> Outcome {
+async fn session(
+    parsed: &ParsedUrl,
+    pull: &RtmpPull,
+    registry: &Arc<Registry>,
+    buffer: BufferConfig,
+    link: &mut LinkEvents,
+) -> Outcome {
     let (mut client, first) = match RtmpClient::connect_play(parsed, CONNECT_TIMEOUT).await {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(stream = %pull.stream, url = %redact_url(&pull.url), error = %e, "rtmp pull: connect failed");
+            link.fail(&e);
             return Outcome::Failed;
         }
     };
     let mut ingest: Option<FlvIngest> = None;
     let mut fps = None;
     for ev in first {
-        if let Some(o) = handle(ev, pull, registry, buffer, &mut ingest, &mut fps) {
+        if let Some(o) = handle(ev, pull, registry, buffer, &mut ingest, &mut fps, link) {
             return o;
         }
     }
@@ -150,12 +165,17 @@ async fn session(parsed: &ParsedUrl, pull: &RtmpPull, registry: &Arc<Registry>, 
             if matches!(ev, PlayEvent::Video { .. } | PlayEvent::Audio { .. }) {
                 last_media = tokio::time::Instant::now();
             }
-            if let Some(o) = handle(ev, pull, registry, buffer, &mut ingest, &mut fps) {
+            if let Some(o) = handle(ev, pull, registry, buffer, &mut ingest, &mut fps, link) {
                 return o;
             }
         }
     }
-    if ingest.is_some() { Outcome::Flowed } else { Outcome::Failed }
+    if ingest.is_some() {
+        Outcome::Flowed
+    } else {
+        link.fail("no media");
+        Outcome::Failed
+    }
 }
 
 /// Runs one pull until its task is aborted (a reload removing it, or
@@ -170,8 +190,15 @@ async fn run(pull: RtmpPull, registry: Arc<Registry>, buffer: BufferConfig) {
     };
     tracing::info!(stream = %pull.stream, url = %redact_url(&pull.url), "rtmp pull started");
     let mut backoff = BACKOFF_MIN;
+    let mut events =
+        registry.link_events(Direction::Pull, parsed_protocol(&pull.url), &pull.stream, redact_url(&pull.url));
     loop {
-        match session(&parsed, &pull, &registry, buffer).await {
+        let outcome = session(&parsed, &pull, &registry, buffer, &mut events).await;
+        // The publisher (in `session`) is gone by now: the stream ended.
+        if matches!(outcome, Outcome::Flowed) {
+            events.down(None, None);
+        }
+        match outcome {
             Outcome::Flowed => {
                 tracing::info!(stream = %pull.stream, "rtmp pull: stream ended; reconnecting");
                 backoff = BACKOFF_MIN;

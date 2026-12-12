@@ -1,0 +1,34 @@
+# Caudal, as installed by Caudal-Setup.exe. Edit freely: the installer never
+# overwrites this file. Every option, explained: caudal.example.toml in the
+# program folder. Check a change with
+#   "C:\Program Files\Caudal\caudal.exe" check "C:\ProgramData\Caudal\caudal.toml"
+# then apply it from the dashboard (or restart Caudal).
+
+[server]
+# Dashboard and API: http://127.0.0.1:8080/ . Without an [admin] login Caudal
+# only listens on loopback; add [admin] (see caudal.example.toml) before
+# opening it to the network with "0.0.0.0:8080".
+http_bind = "127.0.0.1:8080"
+
+[rtmp]
+bind = "0.0.0.0:1935"  # OBS / vMix: rtmp://<this PC>/live/<stream name>
+app = "live"
+play = true
+
+[srt]
+bind = "0.0.0.0:9000"  # SRT: srt://<this PC>:9000?streamid=publish/<name>
+
+# ffmpeg is needed for transcoding, the dashboard's thumbnails and OMT inputs.
+# The installer fills this in when it finds ffmpeg; otherwise point it at your
+# ffmpeg.exe (single quotes keep the backslashes).
+@FFMPEG@
+
+# OMT (Open Media Transport): publish a stream to vMix / OBS on the network,
+# or take an OMT source in. See docs/OMT.md.
+# [[omt.output]]
+# stream = "program"
+# name = "Caudal Program"   # shown as "<PC NAME> (Caudal Program)"
+#
+# [[omt.pull]]
+# stream = "vmix"
+# source = "<PC NAME> (vMix - Output 1)"

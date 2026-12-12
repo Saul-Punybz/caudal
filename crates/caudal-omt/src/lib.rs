@@ -23,5 +23,8 @@ pub mod time;
 pub use feed::{AudioFrame, Feed, FeedConfig, PixelLayout, PushError, SampleLayout, VideoFormat, VideoFrame};
 pub use ingest::{DropReason, PullConfig, PullHandle, PullStats, PullStatsSnapshot, PullStatus, start_pulls};
 pub use open_media_transport::command::Quality;
-pub use output::{OutputConfig, OutputHandle, OutputOptions, OutputStats, OutputStatus, start_outputs};
+pub use output::{
+    AUTO_HW_ABOVE, FFMPEG_DECODE_THREADS, OutputConfig, OutputHandle, OutputOptions, OutputStats, OutputStatus,
+    VideoDecode, start_outputs,
+};
 pub use time::TimeMap;

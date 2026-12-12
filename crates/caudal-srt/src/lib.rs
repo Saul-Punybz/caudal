@@ -161,18 +161,26 @@ impl PullHandle {
     }
 }
 
+/// How long an accepted SRT peer may send nothing at all (keepalives
+/// count) before its connection is closed: libsrt's SRTO_PEERIDLETIMEO
+/// default.
+const PEER_IDLE: Duration = Duration::from_secs(5);
+
 /// Listens until the future is dropped or the socket fails. A caller's
 /// stream id selects the stream and direction: `publish/<name>` or
 /// `#!::r=<name>,m=publish` to send into Caudal; `play/<name>` or
 /// `#!::r=<name>,m=request` to receive a stream as MPEG-TS (batch 6).
 /// `[[srt.push]]` targets run separately: see [`start_pushes`].
 pub async fn serve(cfg: SrtConfig, registry: Arc<Registry>) -> std::io::Result<()> {
-    // A live publisher sends media continuously, so 3 s without any means it
-    // is gone. A caller killed outright never sends SRT's shutdown, and the
-    // default 5 s peer-idle timer (keepalives count) ends the stream late.
-    let mut opts = SrtOptions::default()
-        .latency(Duration::from_millis(u64::from(cfg.latency_ms)))
-        .data_idle_timeout(Duration::from_secs(3));
+    // A gone peer (killed outright, no SRT shutdown) is detected by the
+    // standard peer-idle timer: nothing at all, keepalives included (sent
+    // every 1 s), for 5 s, libsrt's SRTO_PEERIDLETIMEO default. Never a
+    // data-only `data_idle_timeout`: a viewer (`play/...`) sends no data
+    // packets, only ACKs, so it would cut every play session; and a
+    // publisher whose own source stalls for a few seconds would lose its
+    // stream though its connection is fine.
+    let mut opts =
+        SrtOptions::default().latency(Duration::from_millis(u64::from(cfg.latency_ms))).peer_idle_timeout(PEER_IDLE);
     if let Some(passphrase) = cfg.passphrase.clone() {
         opts = opts.passphrase(passphrase);
     }

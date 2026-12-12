@@ -1,9 +1,12 @@
+import { useT } from '../i18n';
+
 interface Props {
   message: string;
 }
 
 /** Shown when the API cannot be reached at all (no prior data to fall back on). */
 export function ErrorState({ message }: Props) {
+  const t = useT();
   return (
     <div
       role="alert"
@@ -12,15 +15,16 @@ export function ErrorState({ message }: Props) {
       <span className="ms text-5xl text-error" aria-hidden="true">
         error
       </span>
-      <h2 className="m-0 text-xl font-medium">Can't reach the Caudal API</h2>
+      <h2 className="m-0 text-xl font-medium">{t("Can't reach the Caudal API")}</h2>
       <p className="num m-0 max-w-md text-sm text-on-surface-variant">{message}</p>
-      <p className="m-0 text-sm text-on-surface-variant">Retrying every second…</p>
+      <p className="m-0 text-sm text-on-surface-variant">{t('Retrying every second…')}</p>
     </div>
   );
 }
 
 /** A slim banner for when we have stale data but the latest poll failed. */
 export function ErrorBanner({ message }: Props) {
+  const t = useT();
   return (
     <div
       role="status"
@@ -29,7 +33,7 @@ export function ErrorBanner({ message }: Props) {
       <span className="ms text-lg" aria-hidden="true">
         warning
       </span>
-      Showing last known data — {message}
+      {t('Showing last known data — {message}', { message })}
     </div>
   );
 }

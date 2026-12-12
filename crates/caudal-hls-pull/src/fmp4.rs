@@ -8,19 +8,20 @@ use bytes::Bytes;
 use caudal_cmaf::demux::Fmp4Demux;
 use caudal_core::{Publisher, TrackInfo};
 use caudal_ts::ingest::Rebase;
-use reqwest::Url;
+
+use crate::playlist::Map;
 
 pub(crate) struct Fmp4Ingest {
     publisher: Publisher,
     demux: Fmp4Demux,
-    /// The `EXT-X-MAP` URI `demux` was built from.
-    map: Url,
+    /// The `EXT-X-MAP` (URI and byte range) `demux` was built from.
+    map: Map,
     tracks: Vec<TrackInfo>,
     rebase: Rebase,
 }
 
 impl Fmp4Ingest {
-    pub(crate) fn new(publisher: Publisher, map: Url, demux: Fmp4Demux) -> Self {
+    pub(crate) fn new(publisher: Publisher, map: Map, demux: Fmp4Demux) -> Self {
         let mut me = Self { publisher, demux, map, tracks: Vec::new(), rebase: Rebase::default() };
         me.announce();
         me
@@ -39,13 +40,13 @@ impl Fmp4Ingest {
         }
     }
 
-    pub(crate) fn map(&self) -> &Url {
+    pub(crate) fn map(&self) -> &Map {
         &self.map
     }
 
     /// A new init segment: new tracks (re-announced if they changed) and a
     /// splice, since its timestamps need not follow the old ones.
-    pub(crate) fn new_init(&mut self, map: Url, demux: Fmp4Demux) {
+    pub(crate) fn new_init(&mut self, map: Map, demux: Fmp4Demux) {
         self.demux = demux;
         self.map = map;
         self.announce();

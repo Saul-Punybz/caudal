@@ -81,6 +81,14 @@ impl TargetStatus {
         self.bytes_sent.fetch_add(n, Ordering::Relaxed);
     }
 
+    pub(crate) fn bytes_sent(&self) -> u64 {
+        self.bytes_sent.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn last_error(&self) -> Option<String> {
+        self.last_error.lock().clone()
+    }
+
     pub(crate) fn to_json(&self) -> super::http::RestreamStatusJson {
         super::http::RestreamStatusJson {
             stream: self.stream.clone(),

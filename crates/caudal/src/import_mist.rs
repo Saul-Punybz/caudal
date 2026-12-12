@@ -427,8 +427,8 @@ fn map_blocking_triggers(
                     key.clone(),
                     format!(
                         "handler `{}` is non-blocking: MistServer does not wait for it and uses its \
-                         `default`, so it only notifies; Caudal's `[hooks]` notifies only on \
-                         stream.started / stream.ended.{tail}",
+                         `default`, so it only notifies; for a notification use `[hooks]` events \
+                         (viewer.started, stream.started; docs/WEBHOOKS.md).{tail}",
                         h.url
                     ),
                 ));
@@ -1496,6 +1496,8 @@ fn import_triggers(file: &MistFile, b: &mut BuiltConfig, notes: &mut Vec<Note>) 
         r.on_error = "deny";
     }
 
+    import_notification_triggers(triggers, &mut handled, b, notes);
+
     for (name, defs) in triggers {
         if handled.contains(name) {
             continue;
@@ -1517,19 +1519,17 @@ fn import_triggers(file: &MistFile, b: &mut BuiltConfig, notes: &mut Vec<Note>) 
                 "Caudal starts no input on demand, so there is no source to override \
                  (docs/REWRITE-HOOK.md, \"STREAM_SOURCE: not done\")"
             }
-            "STREAM_BUFFER" | "LIVE_BANDWIDTH" => {
-                "closest is `[health]` (signed alerts on keyframe gaps, low bitrate, lost publisher), which \
-                 notifies but cannot act on the stream"
+            "STREAM_BUFFER" => {
+                "closest is `[health]` (signed alerts on keyframe gaps, low bitrate, lost publisher; also sent \
+                 to `[hooks]` as health.alert / health.resolved), which notifies but cannot act on the stream"
             }
-            "STREAM_END" | "PUSH_END" | "RECORDING_END" | "USER_END" | "CONN_CLOSE" | "INPUT_ABORT"
-            | "PUSH_INPUT_CLOSE" | "LIVE_TRACK_LIST" | "OUTPUT_END" => {
-                "a notification; Caudal's `[hooks]` notifies only on stream.started / stream.ended (signed \
-                 webhooks), so configure `[hooks]` by hand if those cover it"
+            "LIVE_TRACK_LIST" | "OUTPUT_START" | "OUTPUT_STOP" | "SYSTEM_START" | "SYSTEM_STOP" => {
+                "a notification with no Caudal event; `[hooks]` events are listed in docs/WEBHOOKS.md"
             }
             _ => {
                 "Caudal's blocking hooks cover STREAM_PUSH / USER_NEW / CONN_PLAY (`[auth.hook]`) and \
                  PUSH_REWRITE / PLAY_REWRITE (`[auth.rewrite]`); this trigger has no equivalent. \
-                 `[hooks]` (stream.started / stream.ended) and `[health]` only notify"
+                 `[hooks]` (docs/WEBHOOKS.md) and `[health]` only notify"
             }
         };
         notes.push(note(
@@ -1537,6 +1537,111 @@ fn import_triggers(file: &MistFile, b: &mut BuiltConfig, notes: &mut Vec<Note>) 
             format!("config.triggers.{name}"),
             format!("{count} handler(s): {why}"),
         ));
+    }
+}
+
+/// MistServer notification triggers that have a `[hooks]` event, with what
+/// differs (empty: the same moment, a different payload only).
+const NOTIFY_TRIGGERS: [(&str, &str, &str); 11] = [
+    ("STREAM_END", "stream.ended", ""),
+    ("STREAM_READY", "stream.started", "MistServer can refuse the stream with `false`; Caudal's event only notifies"),
+    ("PUSH_INPUT_CLOSE", "stream.ended", "sent when any publisher's stream ends, not only an incoming push"),
+    ("PUSH_END", "push.ended", ""),
+    ("RECORDING_END", "recording.ended", ""),
+    ("OUTPUT_END", "recording.ended", "Caudal reports recordings only; other outputs are viewer.ended"),
+    ("USER_END", "viewer.ended", ""),
+    ("CONN_CLOSE", "viewer.ended", "per viewer session (MistServer: per connection)"),
+    ("INPUT_ABORT", "pull.failed", "a pull that cannot connect or drops; Caudal has no input process to crash"),
+    (
+        "LIVE_BANDWIDTH",
+        "stream.bandwidth",
+        "once per crossing of `bandwidth_kbps` (MistServer: every keyframe over it, and `false` kills the stream)",
+    ),
+    ("PUSH_OUT_START", "push.started", "after connecting; MistServer asks before, and can change the target"),
+];
+
+/// One `[[hooks.endpoint]]` built from notification triggers.
+#[derive(Debug)]
+struct HookEndpointOut {
+    url: String,
+    events: BTreeSet<&'static str>,
+}
+
+/// Non-blocking triggers with a `[hooks]` event become `[[hooks.endpoint]]`s,
+/// one per handler URL, with the events of every trigger pointing at it.
+fn import_notification_triggers(
+    triggers: &BTreeMap<String, Json>,
+    handled: &mut BTreeSet<String>,
+    b: &mut BuiltConfig,
+    notes: &mut Vec<Note>,
+) {
+    for (name, event, caveat) in NOTIFY_TRIGGERS {
+        let Some(defs) = triggers.get(name) else { continue };
+        handled.insert(name.to_owned());
+        let key = format!("config.triggers.{name}");
+        for h in parse_handlers(defs) {
+            if !is_http_url(&h.url) {
+                notes.push(note(
+                    NoteKind::NoEquivalent,
+                    key.clone(),
+                    format!(
+                        "handler `{}` is an executable, not an http(s) URL: `[hooks]` only POSTs to HTTP \
+                         endpoints; put the script behind a small HTTP service",
+                        h.url
+                    ),
+                ));
+                continue;
+            }
+            if name == "LIVE_BANDWIDTH" {
+                // `params`: the threshold in bytes per second.
+                match h.params.as_deref().and_then(|p| p.trim().parse::<u64>().ok()).filter(|b| *b > 0) {
+                    Some(bytes) => {
+                        let kbps = (bytes * 8).div_ceil(1000);
+                        if b.hooks_bandwidth_kbps.is_some_and(|k| k != kbps) {
+                            notes.push(note(
+                                NoteKind::Approximated,
+                                key.clone(),
+                                "several thresholds: Caudal has one `bandwidth_kbps`; kept the lowest",
+                            ));
+                        }
+                        b.hooks_bandwidth_kbps = Some(b.hooks_bandwidth_kbps.map_or(kbps, |k| k.min(kbps)));
+                    }
+                    None => {
+                        notes.push(note(
+                            NoteKind::NoEquivalent,
+                            key.clone(),
+                            format!("handler `{}` has no bytes-per-second threshold in `params`; not imported", h.url),
+                        ));
+                        continue;
+                    }
+                }
+            }
+            let mut differs: Vec<String> = Vec::new();
+            if !caveat.is_empty() {
+                differs.push(caveat.to_owned());
+            }
+            if !h.streams.is_empty() {
+                differs.push(format!(
+                    "MistServer sent it only for {}; Caudal sends it for every stream (filter on `data.stream`)",
+                    q_list(&h.streams)
+                ));
+            }
+            if h.sync {
+                differs.push("it was blocking; `[hooks]` never waits for an answer".into());
+            }
+            differs.push(PAYLOAD_CAVEAT.into());
+            notes.push(note(
+                if differs.len() == 1 { NoteKind::Translated } else { NoteKind::Approximated },
+                key.clone(),
+                format!("-> `[[hooks.endpoint]]` url = {}, event `{event}`; {}", q(&h.url), differs.join("; ")),
+            ));
+            match b.hook_endpoints.iter_mut().find(|e| e.url == h.url) {
+                Some(e) => {
+                    e.events.insert(event);
+                }
+                None => b.hook_endpoints.push(HookEndpointOut { url: h.url.clone(), events: BTreeSet::from([event]) }),
+            }
+        }
     }
 }
 
@@ -1560,6 +1665,10 @@ struct BuiltConfig {
     record_dir: Option<String>,
     auth_hook: Option<HookOut>,
     auth_rewrite: Option<HookOut>,
+    /// `[[hooks.endpoint]]`s from notification triggers.
+    hook_endpoints: Vec<HookEndpointOut>,
+    /// `[hooks] bandwidth_kbps` from `LIVE_BANDWIDTH`.
+    hooks_bandwidth_kbps: Option<u64>,
     /// `(key, stream)` from `streamkeys`.
     stream_keys: Vec<(String, String)>,
 }
@@ -1683,6 +1792,23 @@ fn build_toml(c: &BuiltConfig) -> String {
             h.publish,
             h.play
         );
+    }
+
+    if !c.hook_endpoints.is_empty() {
+        let _ = write!(
+            out,
+            "\n# From MistServer's notification triggers: signed JSON webhooks, not text\n\
+             # lines. Verify signatures with this secret. docs/WEBHOOKS.md\n\
+             [hooks]\nsecret = {}\n",
+            q(&random_webhook_secret())
+        );
+        if let Some(kbps) = c.hooks_bandwidth_kbps {
+            let _ = writeln!(out, "bandwidth_kbps = {kbps}");
+        }
+        for e in &c.hook_endpoints {
+            let events: Vec<String> = e.events.iter().map(|s| s.to_string()).collect();
+            let _ = write!(out, "\n[[hooks.endpoint]]\nurl = {}\nevents = {}\n", q(&e.url), q_list(&events));
+        }
     }
 
     if !c.stream_keys.is_empty() {
@@ -2163,6 +2289,33 @@ mod tests {
         assert!(has(&result, NoteKind::NoEquivalent, "PLAY_REWRITE", "one `url`"));
         assert!(has(&result, NoteKind::NoEquivalent, "RTMP_PUSH_REWRITE", "whole RTMP URL"));
         caudal_auth::RewriteHook::new(r.to_config().unwrap(), Default::default()).unwrap();
+    }
+
+    #[test]
+    fn notification_triggers_become_hook_endpoints() {
+        let mist = r#"{"config":{"triggers":{
+            "STREAM_END":[["https://ops.example.com/mist",false,[]]],
+            "PUSH_END":[["https://ops.example.com/mist",false,["cam1"]]],
+            "USER_END":[["https://stats.example.com/end",false,[]]],
+            "RECORDING_END":[["/usr/local/bin/archive.sh",false,[]]],
+            "LIVE_BANDWIDTH":[["https://ops.example.com/mist",true,[],"250000"]],
+            "LIVE_TRACK_LIST":[["https://ops.example.com/mist",false,[]]]
+        }}}"#;
+        let (result, cfg) = imported(mist);
+        let hooks = cfg.hooks.to_hooks_config().unwrap().expect("[hooks]");
+        assert_eq!(hooks.endpoints.len(), 2, "one endpoint per URL:\n{}", result.toml);
+        let ops = hooks.endpoints.iter().find(|e| e.url == "https://ops.example.com/mist").unwrap();
+        assert_eq!(ops.events, ["push.ended", "stream.bandwidth", "stream.ended"]);
+        assert!(ops.secret.starts_with("whsec_"));
+        caudal_auth::Hooks::new(Some(hooks.clone()));
+        assert_eq!(cfg.hooks.bandwidth_kbps, Some(2000), "250000 bytes/s");
+        let stats = hooks.endpoints.iter().find(|e| e.url == "https://stats.example.com/end").unwrap();
+        assert_eq!(stats.events, ["viewer.ended"]);
+        assert!(has(&result, NoteKind::Translated, "STREAM_END", "stream.ended"));
+        assert!(has(&result, NoteKind::Approximated, "PUSH_END", "only for"));
+        assert!(has(&result, NoteKind::Approximated, "LIVE_BANDWIDTH", "blocking"));
+        assert!(has(&result, NoteKind::NoEquivalent, "RECORDING_END", "executable"));
+        assert!(has(&result, NoteKind::NoEquivalent, "LIVE_TRACK_LIST", "no Caudal event"));
     }
 
     #[test]

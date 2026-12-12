@@ -40,7 +40,12 @@ jobs:
           Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\ffmpeg"
           $bin = (Get-ChildItem "$env:RUNNER_TEMP\ffmpeg" -Recurse -Filter ffmpeg.exe | Select-Object -First 1).DirectoryName
           Add-Content $env:GITHUB_PATH $bin
-      - name: Smoke test (UDP in, LL-HLS out; MPEG-2 + MP2 through [[udp.push]] and an H.264 copy)
+      # OMT on Windows, as far as a runner without a GPU or vMix can take
+      # it: our own sender and receiver on loopback, the VMX codec, and the
+      # ffmpeg.exe feed (pipes, process kill). Not a real OMT product.
+      - name: OMT tests (loopback pull and output, ffmpeg feed)
+        run: cargo test -p caudal-omt --test feed --test pull --test output --no-fail-fast
+      - name: Smoke test (UDP in, LL-HLS out; MPEG-2 + MP2 through [[udp.push]] and an H.264 copy; OMT out and back in)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -53,6 +58,12 @@ jobs:
           [[udp.pull]]
           stream = "tv"
           url = "udp://127.0.0.1:5000"
+
+          # OMT: "tv" goes out as an OMT source (H.264 decode, VMX encode).
+          # The pull that reads it back is added below, once its port is known.
+          [[omt.output]]
+          stream = "tv"
+          name = "Caudal TV"
 
           # Rolando's chain: VLC sends MPEG-2 + MP2 over UDP; Caudal passes
           # it on untouched to the ATSC multiplexer's IP input.
@@ -85,14 +96,14 @@ jobs:
             "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30",
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
             "-c:v", "libx264", "-preset", "veryfast", "-g", "30", "-c:a", "aac",
-            "-t", "40", "-f", "mpegts", "udp://127.0.0.1:5000?pkt_size=1316"
+            "-t", "120", "-f", "mpegts", "udp://127.0.0.1:5000?pkt_size=1316"
           ) -PassThru -NoNewWindow
           $ff2 = Start-Process ffmpeg -ArgumentList @(
             "-hide_banner", "-loglevel", "error", "-re",
             "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=60000/1001",
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
             "-c:v", "mpeg2video", "-b:v", "6M", "-g", "15", "-c:a", "mp2", "-b:a", "192k",
-            "-t", "40", "-f", "mpegts", "udp://127.0.0.1:5004?pkt_size=1316"
+            "-t", "120", "-f", "mpegts", "udp://127.0.0.1:5004?pkt_size=1316"
           ) -PassThru -NoNewWindow
           try {
             # The pull publishes H.264 + AAC.
@@ -117,6 +128,37 @@ jobs:
             $probe = ffprobe -v error -show_entries stream=codec_name -of csv=p=0 http://127.0.0.1:8080/hls/tv/index.m3u8
             Write-Host "ffprobe over LL-HLS: $probe"
             if (($probe -join ",") -notmatch "h264" -or ($probe -join ",") -notmatch "aac") { throw "LL-HLS does not carry H.264 + AAC" }
+
+            # OMT out and back in: the output's port comes from the API, a
+            # pull on it is added to the config and applied by a live reload
+            # (Windows has no SIGHUP), and the pull publishes H.264 + AAC
+            # (VMX decode, ffmpeg.exe encode).
+            $port = 0
+            for ($i = 0; $i -lt 30 -and $port -eq 0; $i++) {
+              Start-Sleep -Seconds 1
+              try {
+                $o = (Invoke-RestMethod http://127.0.0.1:8080/api/v1/streams/tv).omt.outputs[0]
+                if ($o.url -match ":(\d+)$") { $port = [int]$Matches[1] }
+              } catch {}
+            }
+            if ($port -eq 0) { throw "the OMT output never reported a port" }
+            Write-Host "OMT output: $($o.full_name) at $($o.url)"
+            Add-Content "$dir\caudal.toml" "`n[[omt.pull]]`nstream = `"omtback`"`nurl = `"omt://127.0.0.1:$port`"`n"
+            $reload = Invoke-RestMethod -Method Post http://127.0.0.1:8080/api/v1/config/reload
+            Write-Host "reload: $($reload | ConvertTo-Json -Compress -Depth 5)"
+            $ok = $false
+            for ($i = 0; $i -lt 40 -and -not $ok; $i++) {
+              Start-Sleep -Seconds 1
+              try {
+                $b = Invoke-RestMethod http://127.0.0.1:8080/api/v1/streams/omtback
+                $cb = ($b.tracks | ForEach-Object { $_.codec }) -join ","
+                $ok = $cb -match "h264" -and $cb -match "aac" -and $b.omt.pull.video_in -gt 60
+              } catch {}
+            }
+            if (-not $ok) { throw "omtback (OMT pull of our own output) never published H.264 + AAC: $cb" }
+            $sent = (Invoke-RestMethod http://127.0.0.1:8080/api/v1/streams/tv).omt.outputs[0]
+            Write-Host "omtback published: $cb; pull $($b.omt.pull | ConvertTo-Json -Compress -Depth 4); output receivers $($sent.receivers), frames sent $($sent.frames_sent)"
+            if ($sent.receivers -lt 1 -or $sent.frames_sent -lt 60) { throw "the OMT output reports no receiver or no frames" }
 
             # MPEG-2 + MP2 in, published as such...
             $s2 = Invoke-RestMethod http://127.0.0.1:8080/api/v1/streams/catv
@@ -157,4 +199,21 @@ jobs:
         with:
           name: caudal-windows-x86_64
           path: target/release/caudal.exe
+          if-no-files-found: error
+      - name: Build the installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y | Out-Null
+          }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          & $iscc /Q "/DAppVersion=$version" "/DCaudalExe=$PWD\target\release\caudal.exe" deploy\windows\caudal.iss
+          if ($LASTEXITCODE -ne 0) { throw "iscc failed: $LASTEXITCODE" }
+          Get-ChildItem target\installer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: caudal-windows-installer
+          path: target/installer/Caudal-Setup-*.exe
           if-no-files-found: error

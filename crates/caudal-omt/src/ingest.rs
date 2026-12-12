@@ -361,7 +361,8 @@ impl PullHandle {
     }
 
     /// Tells every pull to stop, without waiting; their streams end within
-    /// about 100 ms (a pull still connecting stops when that attempt ends).
+    /// about 100 ms (a pull still connecting leaves that attempt to finish
+    /// on its own thread).
     pub fn stop(&self) {
         let entries = std::mem::take(&mut *self.inner.entries.lock().unwrap_or_else(|p| p.into_inner()));
         for e in &entries {
@@ -370,7 +371,8 @@ impl PullHandle {
     }
 
     /// [`PullHandle::stop`], then waits (off the runtime) for the threads to
-    /// finish.
+    /// finish. An in-flight connection attempt is not waited for; it ends on
+    /// its own thread within the receiver's connect timeout.
     pub async fn shutdown(&self) {
         let entries = std::mem::take(&mut *self.inner.entries.lock().unwrap_or_else(|p| p.into_inner()));
         for e in &entries {
@@ -450,15 +452,18 @@ fn run(ctx: Ctx) {
         redirects: p.redirects,
     };
     let mut backoff = MIN_BACKOFF;
+    let mut events = ctx.registry.link_events(caudal_core::Direction::Pull, "omt", &p.stream, p.source.clone());
     let rx = loop {
         if ctx.stopped() {
             return;
         }
         tracing::info!(stream = %p.stream, source = %p.source, "omt pull: connecting");
-        match Receiver::connect_address(address.clone(), config, p.directory.clone()) {
-            Ok(rx) => break rx,
-            Err(e) => {
+        match connect(&ctx, &address, config) {
+            None => return,
+            Some(Ok(rx)) => break rx,
+            Some(Err(e)) => {
                 tracing::warn!(stream = %p.stream, source = %p.source, error = %e, retry_in = ?backoff, "omt pull failed");
+                events.fail(&e);
                 if !ctx.sleep(backoff) {
                     return;
                 }
@@ -467,13 +472,41 @@ fn run(ctx: Ctx) {
         }
     };
     tracing::info!(stream = %p.stream, source = %p.source, peer = ?rx.peer_addr(), "omt pull: connected");
-    let mut ingest = Ingest::new(&ctx);
+    events.up();
+    let mut ingest = Ingest::new(&ctx, events);
     ingest.receive(&rx);
     // Stream first (ends at once), then the receiver (its drop joins its
     // threads, bounded).
     drop(ingest);
     drop(rx);
     tracing::info!(stream = %p.stream, "omt pull: stopped");
+}
+
+/// One connection attempt, made on its own thread so that stopping does not
+/// wait for it: `Receiver::connect_address` cannot be interrupted and can
+/// block for seconds (a 2 s TCP connect timeout; on Windows a refused
+/// loopback connect is only reported after SYN retries, ~2 s; a name lookup
+/// waits for the directory). `None` if stopped meanwhile: the attempt is
+/// left to finish on its own and drops whatever receiver it gets.
+fn connect(ctx: &Ctx, address: &Address, config: ReceiverConfig) -> Option<std::io::Result<Receiver>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (address, directory) = (address.clone(), ctx.pull.directory.clone());
+    let spawned = std::thread::Builder::new().name(format!("omt-connect-{}", ctx.pull.stream)).spawn(move || {
+        let _ = tx.send(Receiver::connect_address(address, config, directory));
+    });
+    if let Err(e) = spawned {
+        return Some(Err(e));
+    }
+    while !ctx.stopped() {
+        match rx.recv_timeout(POLL) {
+            Ok(r) => return Some(r),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Some(Err(std::io::Error::other("connect thread panicked")));
+            }
+        }
+    }
+    None
 }
 
 /// Program while viewed, preview while published (see the module docs).
@@ -508,10 +541,12 @@ struct Ingest<'a> {
     last_media: Instant,
     /// A busy stream name was already reported (until the next publish).
     busy_logged: bool,
+    /// `pull.connected` / `pull.disconnected` for `[hooks]`.
+    events: caudal_core::LinkEvents,
 }
 
 impl<'a> Ingest<'a> {
-    fn new(ctx: &'a Ctx) -> Self {
+    fn new(ctx: &'a Ctx, events: caudal_core::LinkEvents) -> Self {
         Ingest {
             ctx,
             decoder: MediaDecoder::new(PreferredVideoFormat::Uyvy),
@@ -521,6 +556,7 @@ impl<'a> Ingest<'a> {
             feed: None,
             last_media: Instant::now(),
             busy_logged: false,
+            events,
         }
     }
 
@@ -566,9 +602,11 @@ impl<'a> Ingest<'a> {
                     },
                     Event::Connected(channel) => {
                         tracing::info!(stream, ?channel, peer = ?rx.peer_addr(), "omt pull: channel connected");
+                        self.events.up();
                     }
                     Event::Closed(channel, reason) => {
                         tracing::warn!(stream, ?channel, ?reason, "omt pull: source disconnected; reconnecting");
+                        self.events.fail(format!("source disconnected: {reason:?}"));
                     }
                     Event::Redirect(to) => {
                         tracing::info!(stream, redirect = ?to, "omt pull: source redirected");

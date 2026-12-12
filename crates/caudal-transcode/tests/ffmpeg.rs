@@ -25,6 +25,9 @@ fn config(streams: &[&str], renditions: &[(&str, u32)]) -> TranscodeConfig {
         }],
         engine: Engine::Ffmpeg,
         ffmpeg: "ffmpeg".into(),
+        // `CAUDAL_TEST_HW=nvenc` (or `auto` ...) runs these with a hardware
+        // encoder; it falls back to libx264 where the test encode fails.
+        hw: std::env::var("CAUDAL_TEST_HW").ok().and_then(|s| caudal_transcode::Hw::parse(&s)).unwrap_or_default(),
         buffer: BufferConfig::default(),
     }
 }

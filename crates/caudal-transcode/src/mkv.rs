@@ -47,7 +47,13 @@ pub enum MkvTrack<'a> {
     Coded(&'a TrackInfo),
     /// Uncompressed video, one whole picture per block, tightly packed in
     /// the layout `fourcc` names (e.g. `UYVY`, `NV12`, `I420`).
-    RawVideo { id: TrackId, width: u32, height: u32, fourcc: [u8; 4] },
+    ///
+    /// `frame_ns` is the nominal frame duration, written as the track's
+    /// DefaultDuration (0 leaves it out). ffmpeg takes the stream's frame rate
+    /// from it; without it, it reads a raw track's rate off the TimecodeScale
+    /// (a microsecond scale looks like 1 000 000 fps), and an encoder's rate
+    /// control then gives each real picture next to no bits.
+    RawVideo { id: TrackId, width: u32, height: u32, fourcc: [u8; 4], frame_ns: u64 },
     /// Interleaved 32-bit float little-endian PCM.
     PcmF32 { id: TrackId, sample_rate: u32, channels: u8 },
 }
@@ -135,9 +141,13 @@ impl MkvWriter {
                     }
                     t.id
                 }
-                MkvTrack::RawVideo { id, width, height, fourcc } => {
+                MkvTrack::RawVideo { id, width, height, fourcc, frame_ns } => {
                     e.push(uint(&[0x83], 1));
                     e.push(element(&[0x86], b"V_UNCOMPRESSED"));
+                    if frame_ns > 0 {
+                        // DefaultDuration, in nanoseconds.
+                        e.push(uint(&[0x23, 0xE3, 0x83], frame_ns));
+                    }
                     e.push(element(
                         &[0xE0],
                         &[
@@ -219,5 +229,34 @@ impl MkvWriter {
         out.extend_from_slice(&rel.to_be_bytes());
         out.push(if keyframe { 0x80 } else { 0 });
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(frame_ns: u64) -> Vec<u8> {
+        let t = MkvTrack::RawVideo { id: TrackId(0), width: 1920, height: 1080, fourcc: *b"UYVY", frame_ns };
+        MkvWriter::with_tracks(&[t], 1_000).1
+    }
+
+    fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        hay.windows(needle.len()).position(|w| w == needle)
+    }
+
+    /// Without DefaultDuration ffmpeg reads a raw track at 1/TimecodeScale
+    /// fps (1 000 000 fps here) and x264 starves every picture of bits.
+    #[test]
+    fn raw_video_declares_its_frame_duration() {
+        let h = raw(16_666_667);
+        let at = find(&h, &[0x23, 0xE3, 0x83]).expect("DefaultDuration written");
+        // An 8-byte size of 3, then 16 666 667 ns big-endian.
+        assert_eq!(&h[at + 3..at + 14], &[0x01, 0, 0, 0, 0, 0, 0, 3, 0xFE, 0x50, 0x2B]);
+    }
+
+    #[test]
+    fn raw_video_without_a_rate_leaves_default_duration_out() {
+        assert_eq!(find(&raw(0), &[0x23, 0xE3, 0x83]), None);
     }
 }

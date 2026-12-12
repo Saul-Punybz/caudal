@@ -1,3 +1,5 @@
+import { useT } from '../i18n';
+
 interface Props {
   live: boolean;
   className?: string;
@@ -5,6 +7,7 @@ interface Props {
 
 /** Never color-only: the word LIVE / Idle always ships with the pill. */
 export function LiveBadge({ live, className = '' }: Props) {
+  const t = useT();
   if (live) {
     return (
       <span
@@ -14,7 +17,7 @@ export function LiveBadge({ live, className = '' }: Props) {
         <span className="ms ms-fill text-sm" aria-hidden="true">
           radio_button_checked
         </span>
-        LIVE
+        {t('LIVE')}
       </span>
     );
   }
@@ -26,7 +29,7 @@ export function LiveBadge({ live, className = '' }: Props) {
       <span className="ms text-sm" aria-hidden="true">
         pause_circle
       </span>
-      Idle
+      {t('Idle')}
     </span>
   );
 }

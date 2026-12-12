@@ -5,6 +5,7 @@ import { EmptyPanel } from '../components/EmptyPanel';
 import { ErrorBanner, ErrorState } from '../components/ErrorState';
 import { StatusChip, type ChipTone } from '../components/StatusChip';
 import { formatBytes, formatDurationSecs } from '../format';
+import { useLang, useT } from '../i18n';
 
 /** Restream targets (`crates/caudal-restream`): pushes a local stream out
  * to another RTMP/RTMPS endpoint (YouTube, Twitch, another Caudal, …). */
@@ -14,17 +15,18 @@ export function Restreams() {
   // empty (or when the server runs without a config file).
   const { data: pushes } = usePolling(listPushes, 5000);
   const { data: rules } = usePolling(listAutoPushes, 5000);
+  const { lang, t } = useLang();
 
   return (
     <main className="flex min-w-0 flex-grow flex-col gap-5 py-5 pl-2 pr-6">
       <header>
-        <h1 className="display m-0 text-4xl leading-none">Restreams</h1>
-        <p className="mt-1 text-sm text-on-surface-variant">Push targets this server is multistreaming to.</p>
+        <h1 className="display m-0 text-4xl leading-none">{t('Restreams')}</h1>
+        <p className="mt-1 text-sm text-on-surface-variant">{t('Push targets this server is multistreaming to.')}</p>
       </header>
 
       {loading && !targets && (
         <div aria-live="polite" className="text-sm text-on-surface-variant">
-          Loading…
+          {t('Loading…')}
         </div>
       )}
 
@@ -34,30 +36,40 @@ export function Restreams() {
         <>
           {error && <ErrorBanner message={error.message} />}
           {targets.length === 0 ? (
-            <EmptyPanel icon="cast" title="No restream targets configured">
+            <EmptyPanel icon="cast" title={t('No restream targets configured')}>
+              {lang === 'es' ? (
+                <>
+                  Agrega una sección <code className="num">[[restream]]</code> a la configuración del servidor —{' '}
+                  <code className="num">stream</code> (qué transmisión local enviar) y <code className="num">url</code> (el destino
+                  RTMP/RTMPS) — y aparecerá aquí.
+                </>
+              ) : (
+                <>
               Add a <code className="num">[[restream]]</code> section to the server config — <code className="num">stream</code>{' '}
               (which local stream to push) and <code className="num">url</code> (the RTMP/RTMPS destination) — and it will show
               up here.
+                </>
+              )}
             </EmptyPanel>
           ) : (
-            <div role="table" aria-label="Restream targets" className="flex flex-col overflow-hidden rounded-lg bg-surface-container-low">
+            <div role="table" aria-label={t('Restream targets')} className="flex flex-col overflow-hidden rounded-lg bg-surface-container-low">
               <div
                 role="row"
                 className="grid grid-cols-[1fr_1.6fr_0.9fr_0.9fr_0.7fr_1.4fr] gap-3 border-b border-outline-variant px-5 py-2 text-xs font-medium uppercase tracking-wide text-on-surface-variant"
               >
-                <span role="columnheader">Stream</span>
-                <span role="columnheader">Target</span>
-                <span role="columnheader">State</span>
+                <span role="columnheader">{t('Stream')}</span>
+                <span role="columnheader">{t('Target')}</span>
+                <span role="columnheader">{t('State')}</span>
                 <span role="columnheader" className="text-right">
-                  Sent
+                  {t('Sent')}
                 </span>
                 <span role="columnheader" className="text-right">
-                  Since
+                  {t('Since')}
                 </span>
-                <span role="columnheader">Last error</span>
+                <span role="columnheader">{t('Last error')}</span>
               </div>
-              {targets.map((t, i) => (
-                <RestreamRow key={`${t.stream}-${t.target}-${i}`} target={t} />
+              {targets.map((x, i) => (
+                <RestreamRow key={`${x.stream}-${x.target}-${i}`} target={x} />
               ))}
             </div>
           )}
@@ -65,18 +77,18 @@ export function Restreams() {
       )}
 
       {pushes && pushes.length > 0 && (
-        <section aria-label="Configured pushes" className="flex flex-col gap-2">
-          <h2 className="m-0 text-xl font-medium">Configured pushes</h2>
+        <section aria-label={t('Configured pushes')} className="flex flex-col gap-2">
+          <h2 className="m-0 text-xl font-medium">{t('Configured pushes')}</h2>
           <p className="m-0 text-sm text-on-surface-variant">
-            Every push in the config (RTMP, SRT, UDP/RTP), including <code className="num">[[push.auto]]</code> patterns.
+            {t('Every push in the config (RTMP, SRT, UDP/RTP), including {auto} patterns.', { auto: '[[push.auto]]' })}
           </p>
-          <ConfigTable label="Configured pushes" entries={pushes} />
+          <ConfigTable label={t('Configured pushes')} entries={pushes} />
         </section>
       )}
 
       {rules && rules.length > 0 && (
-        <section aria-label="Automatic push rules" className="flex flex-col gap-2">
-          <h2 className="m-0 text-xl font-medium">Automatic push rules</h2>
+        <section aria-label={t('Automatic push rules')} className="flex flex-col gap-2">
+          <h2 className="m-0 text-xl font-medium">{t('Automatic push rules')}</h2>
           {rules.map((r, i) => (
             <AutoPushCard key={`${r.url}-${i}`} rule={r} />
           ))}
@@ -87,6 +99,7 @@ export function Restreams() {
 }
 
 function AutoPushCard({ rule }: { rule: AutoPushRule }) {
+  const t = useT();
   return (
     <div className="flex flex-col gap-2 rounded-lg bg-surface-container-low px-5 py-4 text-sm">
       <div className="flex flex-wrap items-center gap-2">
@@ -100,11 +113,11 @@ function AutoPushCard({ rule }: { rule: AutoPushRule }) {
         <StatusChip tone="neutral" icon="cast" label={rule.kind.toUpperCase()} />
       </div>
       {rule.active.length === 0 && rule.skipped.length === 0 && (
-        <div className="text-on-surface-variant">No live stream matches right now.</div>
+        <div className="text-on-surface-variant">{t('No live stream matches right now.')}</div>
       )}
       {rule.active.map((a) => (
         <div key={`a-${a.stream}`} className="flex items-center gap-2">
-          <StatusChip tone="primary" icon="radio_button_checked" label="Pushing" />
+          <StatusChip tone="primary" icon="radio_button_checked" label={t('Pushing')} />
           <span className="font-semibold">{a.stream}</span>
           <span className="num min-w-0 truncate text-on-surface-variant" title={a.url}>
             {a.url}
@@ -113,7 +126,7 @@ function AutoPushCard({ rule }: { rule: AutoPushRule }) {
       ))}
       {rule.skipped.map((k) => (
         <div key={`s-${k.stream}`} className="flex items-center gap-2">
-          <StatusChip tone="neutral" icon="block" label="Skipped" />
+          <StatusChip tone="neutral" icon="block" label={t('Skipped')} />
           <span className="font-semibold">{k.stream}</span>
           <span className="min-w-0 truncate text-xs text-on-surface-variant" title={k.reason}>
             {k.reason}
@@ -140,6 +153,7 @@ function stateChip(state: RestreamState): { tone: ChipTone; icon: string; label:
 
 function RestreamRow({ target }: { target: RestreamStatus }) {
   const chip = stateChip(target.state);
+  const t = useT();
   return (
     <div
       role="row"
@@ -153,7 +167,7 @@ function RestreamRow({ target }: { target: RestreamStatus }) {
         {target.target}
       </span>
       <span role="cell">
-        <StatusChip tone={chip.tone} icon={chip.icon} label={chip.label} spin={chip.spin} />
+        <StatusChip tone={chip.tone} icon={chip.icon} label={t(chip.label)} spin={chip.spin} />
       </span>
       <span role="cell" className="num text-right">
         {formatBytes(target.bytes_sent)}

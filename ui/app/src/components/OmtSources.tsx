@@ -16,6 +16,7 @@ import {
 import { usePolling } from '../hooks/usePolling';
 import { StatusChip } from './StatusChip';
 import { formatCount } from '../format';
+import { useT } from '../i18n';
 
 const INPUT =
   'h-10 w-full min-w-0 rounded-sm border border-outline bg-transparent px-3 text-sm text-on-surface outline-none focus-visible:border-2 focus-visible:border-primary disabled:opacity-50';
@@ -33,6 +34,7 @@ export function OmtSources() {
   const pulls = usePolling(listPulls, 3000);
   const omtPulls = (pulls.data ?? []).filter((p) => p.section === '[[omt.pull]]');
   const [notice, setNotice] = useState<string | null>(null);
+  const t = useT();
 
   function pulledAs(s: OmtSource): string | undefined {
     return omtPulls.find((p) => p.url === s.name || p.url === s.url)?.stream;
@@ -41,10 +43,9 @@ export function OmtSources() {
   return (
     <section aria-label="OMT" className="flex flex-col gap-3">
       <div>
-        <h2 className="m-0 text-xl font-medium">OMT sources on the network</h2>
+        <h2 className="m-0 text-xl font-medium">{t('OMT sources on the network')}</h2>
         <p className="m-0 mt-1 text-sm text-on-surface-variant">
-          Open Media Transport senders (vMix, OBS, another Caudal) found over mDNS or the discovery server. Adding one
-          pulls it into a Caudal stream by name, so it follows the source if its address changes.
+          {t('Open Media Transport senders (vMix, OBS, another Caudal) found over mDNS or the discovery server. Adding one pulls it into a Caudal stream by name, so it follows the source if its address changes.')}
         </p>
       </div>
 
@@ -57,7 +58,7 @@ export function OmtSources() {
       <div className="flex flex-col overflow-hidden rounded-lg bg-surface-container-low">
         {!sources.data && sources.loading && (
           <div aria-live="polite" className="px-5 py-4 text-sm text-on-surface-variant">
-            Looking for OMT sources…
+            {t('Looking for OMT sources…')}
           </div>
         )}
         {!sources.data && sources.error && (
@@ -65,7 +66,7 @@ export function OmtSources() {
             <span className="ms text-error" aria-hidden="true">
               error
             </span>
-            OMT discovery is not available: {sources.error.message}
+            {t('OMT discovery is not available: {error}', { error: sources.error.message })}
           </div>
         )}
         {sources.data && sources.data.length === 0 && (
@@ -73,7 +74,7 @@ export function OmtSources() {
             <span className="ms" aria-hidden="true">
               travel_explore
             </span>
-            No OMT sources found; check mDNS / firewall, or add by omt://host:port.
+            {t('No OMT sources found; check mDNS / firewall, or add by omt://host:port.')}
           </div>
         )}
         {sources.data?.map((s) => (
@@ -98,6 +99,7 @@ function SourceRow({
   onAdded: (msg: string) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const t = useT();
   return (
     <div className="flex flex-col gap-2 border-b border-outline-variant px-5 py-2.5 text-sm last:border-b-0">
       <div className="flex flex-wrap items-center gap-3" style={{ minHeight: 40 }}>
@@ -113,11 +115,11 @@ function SourceRow({
           </div>
         </div>
         {pulledAs ? (
-          <StatusChip tone="neutral" icon="input" label={`Pulled as ${pulledAs}`} />
+          <StatusChip tone="neutral" icon="input" label={t('Pulled as {stream}', { stream: pulledAs })} />
         ) : (
           !open && (
-            <button type="button" className={OUTLINED} onClick={() => setOpen(true)} aria-label={`Add ${source.name}`}>
-              Add
+            <button type="button" className={OUTLINED} onClick={() => setOpen(true)} aria-label={t('Add {name}', { name: source.name })}>
+              {t('Add')}
             </button>
           )
         )}
@@ -125,12 +127,12 @@ function SourceRow({
       {open && !pulledAs && (
         <PullForm
           defaultStream={omtStreamName(source.name)}
-          submitLabel="Add pull"
+          submitLabel={t('Add pull')}
           onCancel={() => setOpen(false)}
           onSubmit={async (stream) => {
             await addPull({ stream, source: source.name });
             setOpen(false);
-            onAdded(`Pulling ${source.name} into ${stream}.`);
+            onAdded(t('Pulling {what} into {stream}.', { what: source.name, stream }));
           }}
         />
       )}
@@ -155,6 +157,7 @@ function PullForm({
 }) {
   const [stream, setStream] = useState(defaultStream);
   const [address, setAddress] = useState('');
+  const t = useT();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -182,7 +185,7 @@ function PullForm({
             value={address}
             onChange={(e) => setAddress(e.target.value)}
             placeholder="omt://host:port"
-            aria-label="OMT address"
+            aria-label={t('OMT address')}
             autoComplete="off"
             className={`${INPUT} num sm:max-w-xs`}
           />
@@ -191,17 +194,17 @@ function PullForm({
           type="text"
           value={stream}
           onChange={(e) => setStream(e.target.value)}
-          placeholder="stream name"
-          aria-label="Caudal stream name"
+          placeholder={t('stream name')}
+          aria-label={t('Caudal stream name')}
           autoComplete="off"
           className={`${INPUT} sm:max-w-[16rem]`}
         />
         <button type="submit" className={PRIMARY} disabled={!ready || busy}>
-          {busy ? 'Adding…' : submitLabel}
+          {busy ? t('Adding…') : submitLabel}
         </button>
         {onCancel && (
           <button type="button" className={OUTLINED} onClick={onCancel} disabled={busy}>
-            Cancel
+            {t('Cancel')}
           </button>
         )}
       </div>
@@ -215,17 +218,18 @@ function PullForm({
 }
 
 function AddByAddress({ onAdded }: { onAdded: (msg: string) => void }) {
+  const t = useT();
   return (
     <div className="flex flex-col gap-2 rounded-lg bg-surface-container-low px-5 py-3">
-      <div className="text-xs font-semibold uppercase tracking-wide text-on-surface-variant">Add by address</div>
+      <div className="text-xs font-semibold uppercase tracking-wide text-on-surface-variant">{t('Add by address')}</div>
       <PullForm
         defaultStream=""
-        submitLabel="Add"
+        submitLabel={t('Add')}
         withAddress
         onSubmit={async (stream, address) => {
           const url = address.startsWith('omt://') ? address : `omt://${address}`;
           await addPull({ stream, url });
-          onAdded(`Pulling ${url} into ${stream}.`);
+          onAdded(t('Pulling {what} into {stream}.', { what: url, stream }));
         }}
       />
     </div>
@@ -241,28 +245,29 @@ function OmtPullTable({ pulls }: { pulls: ConfigEntry[] }) {
     if (s.omt?.pull) status.set(s.name, s.omt.pull);
   }
   const fps = useFps(status);
+  const t = useT();
 
   return (
-    <div role="table" aria-label="OMT pulls" className="flex flex-col overflow-hidden rounded-lg bg-surface-container-low">
+    <div role="table" aria-label={t('OMT pulls')} className="flex flex-col overflow-hidden rounded-lg bg-surface-container-low">
       <div
         role="row"
         className="grid grid-cols-[1fr_1.6fr_1fr_0.6fr_0.6fr_0.7fr_1fr_auto] gap-3 border-b border-outline-variant px-5 py-2 text-xs font-medium uppercase tracking-wide text-on-surface-variant"
       >
-        <span role="columnheader">Stream</span>
-        <span role="columnheader">Source</span>
-        <span role="columnheader">State</span>
+        <span role="columnheader">{t('Stream')}</span>
+        <span role="columnheader">{t('Source')}</span>
+        <span role="columnheader">{t('State')}</span>
         <span role="columnheader" className="text-right">
-          fps in
+          {t('fps in')}
         </span>
         <span role="columnheader" className="text-right">
-          Drops
+          {t('Drops')}
         </span>
         <span role="columnheader" className="text-right">
-          Reconnects
+          {t('Reconnects')}
         </span>
-        <span role="columnheader">Tally</span>
+        <span role="columnheader">{t('Tally')}</span>
         <span role="columnheader" className="sr-only">
-          Actions
+          {t('Actions')}
         </span>
       </div>
       {pulls.map((p) => (
@@ -294,6 +299,7 @@ function useFps(status: Map<string, OmtPullStatus>): Map<string, number> {
 
 function PullRow({ pull, status, fps }: { pull: ConfigEntry; status: OmtPullStatus | undefined; fps: number | null }) {
   const [confirm, setConfirm] = useState(false);
+  const t = useT();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -320,9 +326,9 @@ function PullRow({ pull, status, fps }: { pull: ConfigEntry; status: OmtPullStat
         </span>
         <span role="cell">
           {status?.connected ? (
-            <StatusChip tone="primary" icon="radio_button_checked" label="Connected" />
+            <StatusChip tone="primary" icon="radio_button_checked" label={t('Connected')} />
           ) : (
-            <StatusChip tone="tertiary" icon="sync" label="Connecting" spin />
+            <StatusChip tone="tertiary" icon="sync" label={t('Connecting')} spin />
           )}
         </span>
         <span role="cell" className="num text-right">
@@ -342,9 +348,9 @@ function PullRow({ pull, status, fps }: { pull: ConfigEntry; status: OmtPullStat
             disabled={busy}
             onClick={() => (confirm ? void remove() : setConfirm(true))}
             onBlur={() => setConfirm(false)}
-            aria-label={confirm ? `Confirm removing ${pull.stream}` : `Remove ${pull.stream}`}
+            aria-label={t(confirm ? 'Confirm removing {stream}' : 'Remove {stream}', { stream: pull.stream })}
           >
-            {busy ? 'Removing…' : confirm ? 'Confirm' : 'Remove'}
+            {busy ? t('Removing…') : confirm ? t('Confirm') : t('Remove')}
           </button>
         </span>
       </div>
@@ -359,7 +365,8 @@ function PullRow({ pull, status, fps }: { pull: ConfigEntry; status: OmtPullStat
 
 /** OMT tally (program / preview / neither), icon + word, never color alone. */
 export function TallyChip({ tally }: { tally: OmtTally }) {
-  if (tally.program) return <StatusChip tone="primary" icon="videocam" label="Program" />;
-  if (tally.preview) return <StatusChip tone="tertiary" icon="preview" label="Preview" />;
-  return <StatusChip tone="neutral" icon="videocam_off" label="Off air" />;
+  const t = useT();
+  if (tally.program) return <StatusChip tone="primary" icon="videocam" label={t('Program')} />;
+  if (tally.preview) return <StatusChip tone="tertiary" icon="preview" label={t('Preview')} />;
+  return <StatusChip tone="neutral" icon="videocam_off" label={t('Off air')} />;
 }

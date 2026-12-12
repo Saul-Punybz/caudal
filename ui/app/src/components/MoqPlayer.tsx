@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type MoqWatchElement from '@moq/watch/element';
 import { buildMoqUrl, hexFingerprintToBytes, withTimeout } from '../moq';
 import { MOQ_LATENCY_STEPS, nextMoqLatencyStep } from '../playback';
+import { useT } from '../i18n';
 
 /** A gap between painted frames longer than this counts as a stall (a
  * 25 fps picture paints every 40 ms). */
@@ -177,6 +178,7 @@ export function MoqPlayer({ relayUrl, broadcastName, fingerprint, token, onLaten
     };
   }, [relayUrl, broadcastName, fingerprint, token, attempt]);
 
+  const t = useT();
   return (
     <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-[#0b0d1b]">
       <div ref={mountRef} className="h-full w-full" />
@@ -185,7 +187,7 @@ export function MoqPlayer({ relayUrl, broadcastName, fingerprint, token, onLaten
           aria-live="polite"
           className="pointer-events-none absolute inset-0 flex items-center justify-center text-sm text-on-surface-variant"
         >
-          {status === 'offline' ? 'Broadcast offline' : 'Connecting over MoQ…'}
+          {status === 'offline' ? t('Broadcast offline') : t('Connecting over MoQ…')}
         </div>
       )}
       {playbackError && (
@@ -193,13 +195,13 @@ export function MoqPlayer({ relayUrl, broadcastName, fingerprint, token, onLaten
           role="alert"
           className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/70 p-4 text-center text-sm text-white"
         >
-          <span>MoQ error: {playbackError}</span>
+          <span>{t('MoQ error: {error}', { error: t(playbackError) })}</span>
           <button
             type="button"
             onClick={() => setAttempt((n) => n + 1)}
             className="state-layer h-10 rounded-full bg-primary px-4 text-sm font-semibold text-on-primary"
           >
-            Retry
+            {t('Retry')}
           </button>
         </div>
       )}

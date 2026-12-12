@@ -12,6 +12,7 @@ import { ViewersPanel } from '../components/ViewersPanel';
 import { OmtOutputCard } from '../components/OmtOutputCard';
 import { ErrorBanner, ErrorState } from '../components/ErrorState';
 import { formatCount, formatSeconds, summarizeTrack } from '../format';
+import { useT } from '../i18n';
 
 type Tab = 'outputs' | 'tracks' | 'viewers' | 'health';
 type PlaybackMode = 'hls' | 'webrtc' | 'moq';
@@ -25,6 +26,7 @@ const SWITCH_TIMEOUT_MS = 8000;
 export function StreamDetail() {
   const { name = '' } = useParams<{ name: string }>();
   const [searchParams] = useSearchParams();
+  const t = useT();
   const { data: stream, error } = usePolling(() => getStream(name), 1000);
   // The relay's cert is rotated every so often (see STATUS.md "Batch 5"), not
   // every second, but polling slowly here also means the MoQ option starts
@@ -106,7 +108,7 @@ export function StreamDetail() {
       <main className="flex min-w-0 flex-grow flex-col gap-5 p-6">
         <BackLink />
         <div aria-live="polite" className="text-sm text-on-surface-variant">
-          Loading…
+          {t('Loading…')}
         </div>
       </main>
     );
@@ -120,7 +122,7 @@ export function StreamDetail() {
   // RTMP/SRT sources without Opus arrive as AAC; WHEP can't carry that
   // without transcoding (see STATUS.md "Batch 4"), so the stream is
   // video-only over WebRTC. Said plainly rather than silently dropping audio.
-  const aacOnly = stream.tracks.some((t) => t.kind === 'audio' && t.codec.toLowerCase().includes('aac'));
+  const aacOnly = stream.tracks.some((tr) => tr.kind === 'audio' && tr.codec.toLowerCase().includes('aac'));
 
   // Only the selected player reports latency and auth errors; the outgoing
   // one is on its way out and must not overwrite the new mode's readout.
@@ -170,7 +172,7 @@ export function StreamDetail() {
         role="status"
         className="flex aspect-video w-full items-center justify-center rounded-lg bg-surface-container-high text-sm text-on-surface-variant"
       >
-        {moqError ? "Media over QUIC isn't available on this server yet." : 'Loading MoQ endpoint…'}
+        {moqError ? t("Media over QUIC isn't available on this server yet.") : t('Loading MoQ endpoint…')}
       </div>
     );
   }
@@ -180,7 +182,7 @@ export function StreamDetail() {
       <header className="flex flex-wrap items-center gap-3">
         <BackLink />
         <div className="flex flex-col">
-          <span className="text-xs text-on-surface-variant">Streams</span>
+          <span className="text-xs text-on-surface-variant">{t('Streams')}</span>
           <h1 className="display m-0 text-3xl leading-none">{stream.name}</h1>
         </div>
         <LiveBadge live />
@@ -208,7 +210,7 @@ export function StreamDetail() {
                 <span className="ms text-base" aria-hidden="true">
                   info
                 </span>
-                audio not available over WebRTC for this stream (AAC source)
+                {t('audio not available over WebRTC for this stream (AAC source)')}
               </span>
             )}
           </div>
@@ -216,8 +218,8 @@ export function StreamDetail() {
           {authError ? (
             <TokenPrompt
               refused={authError === 'refused'}
-              onSubmit={(t) => {
-                setToken(t);
+              onSubmit={(tok) => {
+                setToken(tok);
                 setAuthError(null);
               }}
             />
@@ -245,7 +247,7 @@ export function StreamDetail() {
                   aria-live="polite"
                   className="pointer-events-none absolute left-3 top-3 rounded-full bg-black/60 px-3 py-1 text-xs text-white"
                 >
-                  Switching to {MODE_LABEL[mode]}…
+                  {t('Switching to {mode}…', { mode: MODE_LABEL[mode] })}
                 </div>
               )}
             </div>
@@ -254,58 +256,58 @@ export function StreamDetail() {
           <div aria-live="polite" className="flex flex-wrap gap-3 text-sm text-on-surface-variant">
             <span className="num rounded-full bg-surface-container-high px-3 py-1">
               {latency === null
-                ? 'measuring latency…'
+                ? t('measuring latency…')
                 : mode === 'hls'
-                  ? `${latency.toFixed(1)} s behind live`
+                  ? t('{s} s behind live', { s: latency.toFixed(1) })
                   : mode === 'webrtc'
-                    ? `≈ ${Math.round(latency)} ms buffer`
-                    : `≈ ${Math.round(latency)} ms jitter buffer`}
+                    ? t('≈ {ms} ms buffer', { ms: Math.round(latency) })
+                    : t('≈ {ms} ms jitter buffer', { ms: Math.round(latency) })}
             </span>
             <span className="num rounded-full bg-surface-container-high px-3 py-1">
-              {formatCount(stream.stats.viewers)} viewers
+              {t('{n} viewers', { n: formatCount(stream.stats.viewers) })}
             </span>
             <span className="num rounded-full bg-surface-container-high px-3 py-1">
-              {formatBitrate(bitrate)} ingest
+              {t('{rate} ingest', { rate: formatBitrate(bitrate) })}
             </span>
           </div>
         </div>
 
         <aside
-          aria-label="Stream details"
+          aria-label={t('Stream details')}
           className="flex w-full flex-col overflow-hidden rounded-lg bg-surface-container lg:w-[440px]"
         >
-          <div role="tablist" aria-label="Detail sections" className="flex border-b border-outline-variant">
-            <TabButton id="outputs" current={tab} onSelect={setTab} label="Outputs" />
-            <TabButton id="tracks" current={tab} onSelect={setTab} label="Tracks" />
-            <TabButton id="viewers" current={tab} onSelect={setTab} label="Viewers" />
-            <TabButton id="health" current={tab} onSelect={setTab} label="Health" />
+          <div role="tablist" aria-label={t('Detail sections')} className="flex border-b border-outline-variant">
+            <TabButton id="outputs" current={tab} onSelect={setTab} label={t('Outputs')} />
+            <TabButton id="tracks" current={tab} onSelect={setTab} label={t('Tracks')} />
+            <TabButton id="viewers" current={tab} onSelect={setTab} label={t('Viewers')} />
+            <TabButton id="health" current={tab} onSelect={setTab} label={t('Health')} />
           </div>
 
           {tab === 'outputs' && (
             <div role="tabpanel" className="flex flex-col gap-3 p-4">
               <div className="text-xs font-semibold uppercase tracking-wide text-on-surface-variant">
-                Publish here
+                {t('Publish here')}
               </div>
               <CopyRow icon="input" label="RTMP · OBS, ffmpeg" url={rtmpUrl} />
               <div className="mt-1 text-xs font-semibold uppercase tracking-wide text-on-surface-variant">
-                Play it
+                {t('Play it')}
               </div>
               <CopyRow icon="stream" label="LL-HLS" tag="hls.js / Safari" url={hlsUrl} />
               <CopyRow
                 icon="podcasts"
                 label="WebRTC (WHEP)"
-                tag={aacOnly ? 'POST · video only' : 'POST · H.264 + Opus'}
+                tag={aacOnly ? t('POST · video only') : 'POST · H.264 + Opus'}
                 url={whepUrl}
               />
               {moq ? (
                 <>
-                  <CopyRow icon="bolt" label="Media over QUIC relay" tag="WebTransport" url={moq.url} />
-                  <CopyRow icon="podcasts" label="Broadcast name" tag="= stream name" url={stream.name} />
+                  <CopyRow icon="bolt" label={t('Media over QUIC relay')} tag="WebTransport" url={moq.url} />
+                  <CopyRow icon="podcasts" label={t('Broadcast name')} tag={t('= stream name')} url={stream.name} />
                   {moq.fingerprint && (
                     <CopyRow
                       icon="fingerprint"
-                      label="Certificate fingerprint"
-                      tag="sha-256, self-signed"
+                      label={t('Certificate fingerprint')}
+                      tag={t('sha-256, self-signed')}
                       url={moq.fingerprint}
                     />
                   )}
@@ -314,12 +316,12 @@ export function StreamDetail() {
                 <CopyRow
                   icon="bolt"
                   label="Media over QUIC"
-                  tag={moqError ? 'not available yet' : 'loading…'}
-                  url="not yet available"
+                  tag={moqError ? t('not available yet') : t('loading…')}
+                  url={t('not yet available')}
                   disabled
                 />
               )}
-              <CopyRow icon="swap_calls" label="SRT" tag="coming soon" url="not yet available" disabled />
+              <CopyRow icon="swap_calls" label="SRT" tag={t('coming soon')} url={t('not yet available')} disabled />
               <OmtOutputCard stream={stream.name} />
             </div>
           )}
@@ -327,20 +329,20 @@ export function StreamDetail() {
           {tab === 'tracks' && (
             <div role="tabpanel" className="flex flex-col gap-2 p-4">
               {stream.tracks.length === 0 && (
-                <p className="text-sm text-on-surface-variant">No tracks reported.</p>
+                <p className="text-sm text-on-surface-variant">{t('No tracks reported.')}</p>
               )}
-              {stream.tracks.map((t) => (
-                <div key={t.id} className="flex gap-3 rounded-md bg-surface-container-high p-3.5">
+              {stream.tracks.map((tr) => (
+                <div key={tr.id} className="flex gap-3 rounded-md bg-surface-container-high p-3.5">
                   <span className="ms text-primary" aria-hidden="true">
-                    {t.kind === 'video' ? 'videocam' : t.kind === 'audio' ? 'graphic_eq' : 'description'}
+                    {tr.kind === 'video' ? 'videocam' : tr.kind === 'audio' ? 'graphic_eq' : 'description'}
                   </span>
                   <div>
                     <div className="font-semibold">
-                      Track {t.id} · {t.kind}
+                      {t('Track {id} · {kind}', { id: tr.id, kind: t(tr.kind) })}
                     </div>
                     <div className="num text-sm text-on-surface-variant">
-                      {summarizeTrack(t)} · timescale {formatCount(t.timescale)}
-                      {t.lang ? ` · ${t.lang}` : ''}
+                      {summarizeTrack(tr)} · {t('timescale {n}', { n: formatCount(tr.timescale) })}
+                      {tr.lang ? ` · ${tr.lang}` : ''}
                     </div>
                   </div>
                 </div>
@@ -354,12 +356,12 @@ export function StreamDetail() {
             <div role="tabpanel" className="flex flex-col gap-1 p-4">
               <HealthRow
                 ok={framesRising}
-                label="Ingest frames rising"
-                detail={framesRising === null ? 'measuring…' : formatCount(stream.stats.frames_in)}
+                label={t('Ingest frames rising')}
+                detail={framesRising === null ? t('measuring…') : formatCount(stream.stats.frames_in)}
               />
               <HealthRow
                 ok={stream.stats.buffered_ms > 0}
-                label="Buffer holding data"
+                label={t('Buffer holding data')}
                 detail={formatSeconds(stream.stats.buffered_ms)}
               />
             </div>
@@ -371,10 +373,11 @@ export function StreamDetail() {
 }
 
 function BackLink() {
+  const t = useT();
   return (
     <Link
       to="/"
-      aria-label="Back to overview"
+      aria-label={t('Back to overview')}
       className="state-layer flex items-center justify-center rounded-full text-on-surface no-underline"
       style={{ width: 48, height: 48 }}
     >
@@ -393,7 +396,7 @@ function TabButton({
 }: {
   id: Tab;
   current: Tab;
-  onSelect: (t: Tab) => void;
+  onSelect: (tab: Tab) => void;
   label: string;
 }) {
   const selected = id === current;
@@ -439,10 +442,11 @@ function ModeSwitch({
   moqDisabled: boolean;
   onChange: (mode: PlaybackMode) => void;
 }) {
+  const t = useT();
   return (
     <div
       role="radiogroup"
-      aria-label="Playback protocol"
+      aria-label={t('Playback protocol')}
       className="inline-flex h-10 overflow-hidden rounded-full border border-outline"
     >
       <SegButton label={MODE_LABEL.hls} selected={mode === 'hls'} onSelect={() => onChange('hls')} />
@@ -452,7 +456,7 @@ function ModeSwitch({
         selected={mode === 'moq'}
         onSelect={() => onChange('moq')}
         disabled={moqDisabled}
-        disabledReason="needs WebTransport (Chrome, Edge, Firefox)"
+        disabledReason={t('needs WebTransport (Chrome, Edge, Firefox)')}
       />
     </div>
   );
@@ -498,6 +502,7 @@ function SegButton({
  * ("token refused"). An M3 outlined text field with a floating label. */
 function TokenPrompt({ refused, onSubmit }: { refused: boolean; onSubmit: (token: string) => void }) {
   const [value, setValue] = useState('');
+  const t = useT();
   return (
     <div
       role="alert"
@@ -507,7 +512,7 @@ function TokenPrompt({ refused, onSubmit }: { refused: boolean; onSubmit: (token
         {refused ? 'block' : 'lock'}
       </span>
       <p className="m-0 text-sm text-on-surface-variant">
-        {refused ? 'Token refused.' : 'This stream needs a token to play.'}
+        {refused ? t('Token refused.') : t('This stream needs a token to play.')}
       </p>
       <form
         className="flex w-full max-w-xs items-center gap-2"
@@ -524,7 +529,7 @@ function TokenPrompt({ refused, onSubmit }: { refused: boolean; onSubmit: (token
             type="text"
             value={value}
             onChange={(e) => setValue(e.target.value)}
-            aria-label="Play token"
+            aria-label={t('Play token')}
             autoComplete="off"
             className="h-12 w-full min-w-0 rounded-sm border border-outline bg-transparent px-3.5 text-sm text-on-surface outline-none focus-visible:border-2 focus-visible:border-primary"
           />
@@ -533,7 +538,7 @@ function TokenPrompt({ refused, onSubmit }: { refused: boolean; onSubmit: (token
           type="submit"
           className="state-layer h-12 flex-shrink-0 rounded-full bg-primary px-4 text-sm font-semibold text-on-primary"
         >
-          Play
+          {t('Play')}
         </button>
       </form>
     </div>

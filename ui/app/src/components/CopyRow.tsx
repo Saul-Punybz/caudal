@@ -1,3 +1,4 @@
+import { useT } from '../i18n';
 import { useState } from 'react';
 
 interface Props {
@@ -10,6 +11,7 @@ interface Props {
 
 /** One copyable URL row, used for both the "publish here" and "play it" lists. */
 export function CopyRow({ icon, label, tag, url, disabled = false }: Props) {
+  const t = useT();
   const [copied, setCopied] = useState(false);
 
   async function copy() {
@@ -49,7 +51,7 @@ export function CopyRow({ icon, label, tag, url, disabled = false }: Props) {
         type="button"
         onClick={copy}
         disabled={disabled}
-        aria-label={copied ? `Copied ${label} URL` : `Copy ${label} URL`}
+        aria-label={t(copied ? 'Copied {label} URL' : 'Copy {label} URL', { label })}
         className="state-layer flex flex-shrink-0 items-center justify-center rounded-full border-0 bg-transparent text-on-surface-variant disabled:cursor-not-allowed"
         style={{ width: 44, height: 44 }}
       >

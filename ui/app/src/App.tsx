@@ -9,10 +9,12 @@ import { Recordings } from './pages/Recordings';
 import { Ingest } from './pages/Ingest';
 import { Login } from './pages/Login';
 import { useAuth } from './auth';
+import { useT } from './i18n';
 
 export function App() {
   const { state, refresh } = useAuth();
   const location = useLocation();
+  const t = useT();
 
   if (state.status === 'loading') {
     return <div className="h-screen w-screen bg-surface" aria-busy="true" />;
@@ -40,7 +42,7 @@ export function App() {
           path="*"
           element={
             <main className="flex flex-grow items-center justify-center text-on-surface-variant">
-              Not found.
+              {t('Not found.')}
             </main>
           }
         />

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ReconnectingPill, type AuthErrorKind } from './Player';
 import { WebRtcError, measureJitterBufferMs, startWhep, videoFramesDecoded, type WhepSession } from '../webrtc';
 import { onFirstVideoFrame, retryDelayMs } from '../playback';
+import { useT } from '../i18n';
 
 interface Props {
   /** Absolute `<origin>/whep/<name>` URL. */
@@ -153,6 +154,7 @@ export function WebRtcPlayer({ url, token, onLatencyMs, onAuthError, onFirstFram
     };
   }, [url, token]);
 
+  const t = useT();
   return (
     <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-[#0b0d1b]">
       <video
@@ -162,14 +164,14 @@ export function WebRtcPlayer({ url, token, onLatencyMs, onAuthError, onFirstFram
         playsInline
         controls
         className="h-full w-full"
-        aria-label="Live preview over WebRTC"
+        aria-label={t('Live preview over WebRTC')}
       />
       {playbackError ? (
         <div
           role="alert"
           className="absolute inset-0 flex items-center justify-center bg-black/70 p-4 text-center text-sm text-white"
         >
-          WebRTC error: {playbackError}. Retrying…
+          {t('WebRTC error: {error}. Retrying…', { error: playbackError })}
         </div>
       ) : (
         reconnecting && <ReconnectingPill />

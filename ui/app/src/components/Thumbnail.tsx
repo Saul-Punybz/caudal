@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { thumbnailUrl } from '../api';
+import { useT } from '../i18n';
 
 interface Props {
   stream: string;
@@ -20,6 +21,7 @@ interface Props {
  * error. Refreshing pauses while the tab is hidden. */
 export function Thumbnail({ stream, width = 640, refreshMs = 5000, className = '' }: Props) {
   const [src, setSrc] = useState<string | null>(null);
+  const t = useT();
 
   useEffect(() => {
     setSrc(null);
@@ -52,7 +54,7 @@ export function Thumbnail({ stream, width = 640, refreshMs = 5000, className = '
       className={`relative flex items-center justify-center overflow-hidden bg-[var(--md-sys-color-surface-container-lowest)] ${className}`}
     >
       {src ? (
-        <img src={src} alt={`Latest frame of ${stream}`} className="h-full w-full object-contain" />
+        <img src={src} alt={t('Latest frame of {stream}', { stream })} className="h-full w-full object-contain" />
       ) : (
         <span className="ms text-5xl text-on-surface-variant" aria-hidden="true">
           videocam

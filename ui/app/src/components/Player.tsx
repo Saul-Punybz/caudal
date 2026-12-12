@@ -1,6 +1,7 @@
 import type Hls from 'hls.js';
 import { useEffect, useRef, useState } from 'react';
 import { isStrandedBehindLive, onFirstVideoFrame, retryDelayMs, watchForFreeze } from '../playback';
+import { useT } from '../i18n';
 
 export type AuthErrorKind = 'missing' | 'refused';
 
@@ -236,6 +237,7 @@ export function Player({ streamName, token, onLatency, onAuthError, onFirstFrame
     };
   }, [streamName, token]);
 
+  const t = useT();
   return (
     <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-[#0b0d1b]">
       <video
@@ -245,14 +247,14 @@ export function Player({ streamName, token, onLatency, onAuthError, onFirstFrame
         playsInline
         controls
         className="h-full w-full"
-        aria-label={`Live preview of ${streamName}`}
+        aria-label={t('Live preview of {name}', { name: streamName })}
       />
       {playbackError ? (
         <div
           role="alert"
           className="absolute inset-0 flex items-center justify-center bg-black/70 p-4 text-center text-sm text-white"
         >
-          Playback error: {playbackError}. Retrying…
+          {t('Playback error: {error}. Retrying…', { error: t(playbackError) })}
         </div>
       ) : (
         reconnecting && <ReconnectingPill />
@@ -263,13 +265,14 @@ export function Player({ streamName, token, onLatency, onAuthError, onFirstFrame
 
 /** Small, non-blocking notice over a player that is re-establishing its
  * session; the last picture stays visible underneath. */
-export function ReconnectingPill({ label = 'Reconnecting…' }: { label?: string }) {
+export function ReconnectingPill({ label }: { label?: string }) {
+  const t = useT();
   return (
     <div
       aria-live="polite"
       className="pointer-events-none absolute left-3 top-3 rounded-full bg-black/60 px-3 py-1 text-xs text-white"
     >
-      {label}
+      {label ?? t('Reconnecting…')}
     </div>
   );
 }

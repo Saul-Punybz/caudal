@@ -3,6 +3,7 @@ import { addOmtOutput, listOmtOutputs, removeOmtOutput, totalDropped, type OmtOu
 import { usePolling } from '../hooks/usePolling';
 import { formatCount } from '../format';
 import { TallyChip } from './OmtSources';
+import { useT } from '../i18n';
 
 /** "OMT output" in a stream's Outputs tab (docs/OMT.md): send this stream
  * out as an OMT source that vMix / OBS list as `<PC NAME> (<name>)`.
@@ -11,10 +12,11 @@ import { TallyChip } from './OmtSources';
 export function OmtOutputCard({ stream }: { stream: string }) {
   const { data, error } = usePolling(listOmtOutputs, 2000);
   const outputs = (data ?? []).filter((o) => o.stream === stream);
+  const t = useT();
 
   return (
     <div className="flex flex-col gap-2">
-      <div className="mt-1 text-xs font-semibold uppercase tracking-wide text-on-surface-variant">OMT output</div>
+      <div className="mt-1 text-xs font-semibold uppercase tracking-wide text-on-surface-variant">{t('OMT output')}</div>
       {!data && error && <div className="text-xs text-error">{error.message}</div>}
       {outputs.map((o) => (
         <OutputRow key={o.name} output={o} />
@@ -26,6 +28,7 @@ export function OmtOutputCard({ stream }: { stream: string }) {
 
 function EnableForm({ stream }: { stream: string }) {
   const [name, setName] = useState(stream);
+  const t = useT();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -50,13 +53,13 @@ function EnableForm({ stream }: { stream: string }) {
       <div className="flex items-center gap-2">
         <label className="relative min-w-0 flex-grow">
           <span className="absolute -top-2 left-2.5 rounded-sm bg-surface-container-high px-1 text-xs text-on-surface-variant">
-            Source name
+            {t('Source name')}
           </span>
           <input
             type="text"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            aria-label="OMT source name"
+            aria-label={t('OMT source name')}
             autoComplete="off"
             className="h-10 w-full min-w-0 rounded-sm border border-outline bg-transparent px-3 text-sm text-on-surface outline-none focus-visible:border-2 focus-visible:border-primary"
           />
@@ -66,11 +69,12 @@ function EnableForm({ stream }: { stream: string }) {
           disabled={!name.trim() || busy}
           className="state-layer h-10 flex-shrink-0 rounded-full bg-primary px-5 text-sm font-semibold text-on-primary disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {busy ? 'Enabling…' : 'Enable'}
+          {busy ? t('Enabling…') : t('Enable')}
         </button>
       </div>
       <div className="text-xs text-on-surface-variant">
-        Receivers (vMix, OBS) list it as <span className="num">&lt;PC NAME&gt; ({name.trim() || 'name'})</span>.
+        {t('Receivers (vMix, OBS) list it as')}{' '}
+        <span className="num">&lt;{t('PC NAME')}&gt; ({name.trim() || t('name')})</span>.
       </div>
       {error && (
         <div role="alert" className="text-xs text-error">
@@ -85,6 +89,7 @@ function OutputRow({ output }: { output: OmtOutput }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const st = output.status;
+  const t = useT();
 
   async function disable() {
     setBusy(true);
@@ -105,9 +110,9 @@ function OutputRow({ output }: { output: OmtOutput }) {
         </span>
         <div className="min-w-0 flex-grow">
           <div className="truncate text-sm font-semibold" title={st?.full_name ?? undefined}>
-            {st?.full_name ?? `<PC NAME> (${output.name})`}
+            {st?.full_name ?? `<${t('PC NAME')}> (${output.name})`}
           </div>
-          <div className="num truncate text-xs text-on-surface-variant">{st?.url ?? 'starting…'}</div>
+          <div className="num truncate text-xs text-on-surface-variant">{st?.url ?? t('starting…')}</div>
         </div>
         <button
           type="button"
@@ -115,17 +120,17 @@ function OutputRow({ output }: { output: OmtOutput }) {
           disabled={busy}
           className="state-layer h-10 flex-shrink-0 rounded-full border border-outline bg-transparent px-4 text-sm font-semibold text-on-surface disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {busy ? 'Disabling…' : 'Disable'}
+          {busy ? t('Disabling…') : t('Disable')}
         </button>
       </div>
       {st && (
         <div aria-live="polite" className="flex flex-wrap items-center gap-2 text-xs text-on-surface-variant">
           <TallyChip tally={st.tally} />
-          <span className="num">{formatCount(st.receivers)} receivers</span>
+          <span className="num">{t('{n} receivers', { n: formatCount(st.receivers) })}</span>
           <span aria-hidden="true">·</span>
-          <span className="num">{formatCount(st.frames_sent)} frames sent</span>
+          <span className="num">{t('{n} frames sent', { n: formatCount(st.frames_sent) })}</span>
           <span aria-hidden="true">·</span>
-          <span className="num">{formatCount(totalDropped(st.dropped))} dropped</span>
+          <span className="num">{t('{n} dropped', { n: formatCount(totalDropped(st.dropped)) })}</span>
         </div>
       )}
       {error && (

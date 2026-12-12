@@ -1197,6 +1197,36 @@ pub struct OmtOutputEntry {
     /// Absent: the OMT library's default cap (128).
     #[serde(default)]
     pub max_connections: Option<usize>,
+    /// How H.264 is decoded before the VMX encode: "auto" (default),
+    /// "cpu", "ffmpeg" or "hw".
+    #[serde(default)]
+    pub decode: OmtDecode,
+}
+
+/// `[[omt.output]] decode`.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OmtDecode {
+    /// In process up to 1080p30, on a hardware decoder above.
+    #[default]
+    Auto,
+    /// In process (`rusty_h264`, one thread).
+    Cpu,
+    /// ffmpeg in software, several threads.
+    Ffmpeg,
+    /// ffmpeg on a hardware decoder (software if none opens).
+    Hw,
+}
+
+impl OmtDecode {
+    pub fn to_omt(self) -> caudal_omt::VideoDecode {
+        match self {
+            OmtDecode::Auto => caudal_omt::VideoDecode::Auto,
+            OmtDecode::Cpu => caudal_omt::VideoDecode::Cpu,
+            OmtDecode::Ffmpeg => caudal_omt::VideoDecode::Ffmpeg,
+            OmtDecode::Hw => caudal_omt::VideoDecode::Hw,
+        }
+    }
 }
 
 /// Security settings the config accepts and validates but the pinned OMT
@@ -1394,6 +1424,7 @@ impl OmtSection {
                 discovery: discovery.clone(),
                 bind: o.bind,
                 max_connections: o.max_connections,
+                decode: o.decode.to_omt(),
             })
             .collect()
     }
@@ -1407,12 +1438,15 @@ pub struct TranscodeSection {
     /// "ffmpeg" (default) or "rusty_h264".
     pub engine: String,
     pub ffmpeg: std::path::PathBuf,
+    /// Video encoder for the ffmpeg engine: "none" (libx264, default),
+    /// "auto", "nvenc", "qsv", "amf", "vaapi" or "videotoolbox".
+    pub hw: String,
     pub ladder: Vec<LadderEntry>,
 }
 
 impl Default for TranscodeSection {
     fn default() -> Self {
-        Self { engine: "ffmpeg".into(), ffmpeg: "ffmpeg".into(), ladder: Vec::new() }
+        Self { engine: "ffmpeg".into(), ffmpeg: "ffmpeg".into(), hw: "none".into(), ladder: Vec::new() }
     }
 }
 
@@ -1442,6 +1476,9 @@ impl TranscodeSection {
         &self,
         buffer: BufferConfig,
     ) -> Result<Option<caudal_transcode::TranscodeConfig>, String> {
+        let hw = caudal_transcode::Hw::parse(&self.hw).ok_or_else(|| {
+            format!("[transcode] unknown hw `{}` (none, auto, nvenc, qsv, amf, vaapi or videotoolbox)", self.hw)
+        })?;
         if self.ladder.is_empty() {
             return Ok(None);
         }
@@ -1480,6 +1517,7 @@ impl TranscodeSection {
                 .collect(),
             engine,
             ffmpeg: self.ffmpeg.clone(),
+            hw,
             buffer,
         }))
     }
@@ -2723,6 +2761,7 @@ impl Config {
                 ladders: Vec::new(),
                 engine: caudal_transcode::Engine::Ffmpeg,
                 ffmpeg: self.transcode.ffmpeg.clone(),
+                hw: caudal_transcode::Hw::parse(&self.transcode.hw).unwrap_or_default(),
                 buffer,
             }
         })
@@ -3022,6 +3061,33 @@ mod tests {
             bad("[[multicast]]\nstream = \"a\"\ngroup = \"239.1.1.1:1\"\n[[multicast]]\nstream = \"b\"\ngroup = \"239.1.1.1:1\"\n")
                 .contains("used twice")
         );
+    }
+
+    #[test]
+    fn transcode_hw_option() {
+        let ladder = "[[transcode.ladder]]\nstreams = [\"*\"]\n\
+                      [[transcode.ladder.rendition]]\nlabel = \"480p\"\nheight = 480\nvideo_kbps = 1000\n";
+        let hw = |v: Option<&str>| {
+            let hw = v.map(|v| format!("hw = \"{v}\"\n")).unwrap_or_default();
+            let cfg: Config = toml::from_str(&format!("[transcode]\n{hw}{ladder}")).unwrap();
+            cfg.validate().map(|()| cfg.transcode_runtime_config(BufferConfig::default()).hw)
+        };
+        assert_eq!(hw(None), Ok(caudal_transcode::Hw::None), "software unless asked");
+        for (name, want) in [
+            ("none", caudal_transcode::Hw::None),
+            ("auto", caudal_transcode::Hw::Auto),
+            ("nvenc", caudal_transcode::Hw::Nvenc),
+            ("qsv", caudal_transcode::Hw::Qsv),
+            ("amf", caudal_transcode::Hw::Amf),
+            ("vaapi", caudal_transcode::Hw::Vaapi),
+            ("videotoolbox", caudal_transcode::Hw::VideoToolbox),
+        ] {
+            assert_eq!(hw(Some(name)), Ok(want), "{name}");
+        }
+        assert!(hw(Some("cuda")).unwrap_err().contains("unknown hw `cuda`"));
+        // Checked even without ladders.
+        let cfg: Config = toml::from_str("[transcode]\nhw = \"gpu\"\n").unwrap();
+        assert!(cfg.validate().unwrap_err().contains("unknown hw"));
     }
 
     #[test]

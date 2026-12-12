@@ -51,6 +51,7 @@ stream = "program"                   # any H.264 stream, or a rendition "program
 name = "Caudal Program"              # announced as "MACHINE (Caudal Program)"
 quality = "default"                  # default follows what receivers ask for
 encoder_threads = 0                  # VMX encoder threads; 0 = half the hardware threads, 1-8
+decode = "auto"                      # cpu | ffmpeg | hw | auto (in process up to 1080p30, hw above)
 ```
 
 ### `[omt]`
@@ -101,6 +102,38 @@ stream has viewers, preview while it is published.
 | `bind` | all interfaces | Listen on this address only. |
 | `allow` | any | CIDRs receivers may connect from. **Not enforced yet.** |
 | `max_connections` | 128 (the OMT library's cap) | 1..=1000 receiver connections at once; more are closed as they arrive. |
+| `decode` | `auto` | Where H.264 is decoded before the VMX encode. `cpu`: in process (`rusty_h264`, one thread, lowest latency; ffmpeg only for profiles it lacks). `ffmpeg`: an ffmpeg process, software, 4 threads (each thread past the first adds a frame of latency). `hw`: an ffmpeg process on the first hardware decoder that opens (`-hwaccel cuda`, then `d3d11va` on Windows; `cuda`, `vaapi` on Linux; `videotoolbox` on macOS), software if none does. `auto`: `cpu` up to 1920x1080 at 30 fps (pixels per second; unknown frame rate counts as 30), `hw` above. Without ffmpeg everything `rusty_h264` can decode stays in process. `caudal doctor` prints the hardware decoder found (`omt output decode`). |
+
+#### Decode at 1080p60 and 2160p60
+
+`rusty_h264` decodes a picture on one thread, so one output tops out around
+1080p60 (that thread near 80 % of a core with real content) and cannot do
+2160p60. `decode = "auto"` moves anything above 1080p30 to ffmpeg; ffmpeg's
+raw I420 comes back on a pipe and is VMX-encoded on a thread of its own
+while the next picture is read. Measured on the Windows PC (Ryzen 9 3900XT,
+RTX 3080, ffmpeg 9.1), `testsrc2` H.264 over RTMP into one output, one
+`omt recv` receiver, 20 s:
+
+| source | `decode` | caudal.exe | ffmpeg | GPU / NVDEC | received | dropped |
+|---|---|---|---|---|---|---|
+| 1080p60 | before (in process) | 1.13 cores, decode thread 48 % | - | - | 60 fps | 0 |
+| 1080p60 | `cpu` | 1.28, decode thread 57 % | - | - | 60 fps | 0 |
+| 1080p60 | `auto` (= `hw`, cuda) | 0.61, busiest thread 8 % | 0.19 | 13 % / 17 % | 60 fps | 0 |
+| 1080p60 | `ffmpeg` (4 threads) | 0.89 | 0.48 | - | 60 fps | 0 |
+| 2160p60 | before (in process) | 2.29, decode thread 97 % | - | - | 31-36 fps | 653 in 20 s |
+| 2160p60 | `cpu` | 2.14, decode thread 99 % | - | - | 27-31 fps | 697 |
+| 2160p60 | `auto` (= `hw`, cuda) | 2.6-2.9 | 1.0-1.1 | 24 % / 52 % | 60 fps | 0 |
+| 2160p60 | `ffmpeg` (4 threads) | 2.4-3.3 | 1.5-1.8 | - | 60 fps | 0 |
+
+At 2160p60 the rest of the cost is the VMX encode (receiver side: ~300
+Mbit/s) and the raw picture on the pipe (~750 MB/s; a Windows pipe moved
+about 80 fps of 2160p I420 at most here, so there is little headroom). One
+`hw` run of three, with other builds running on the machine, got 51-54 fps;
+before the pipe read and the VMX encode were split onto two threads both
+ffmpeg modes got 52-56 fps. `hw` has no frame-thread latency (software
+ffmpeg with 4 threads holds up to 3 more pictures: 50 ms at 60 fps), which
+is why `auto` picks it. The hardware decoder is probed when the output
+starts, so the first receiver does not wait for the probe.
 
 ### Reload
 

@@ -14,7 +14,9 @@
 //!   CABAC, B-frames) decodes in process with `rusty_h264`, reordered to
 //!   display order; other H.264 (High 10, 4:2:2, 4:4:4) goes through an
 //!   ffmpeg subprocess (`-f h264` in, raw I420 out) when
-//!   [`OutputOptions::ffmpeg`] is set. The I420 picture is VMX-encoded by
+//!   [`OutputOptions::ffmpeg`] is set. [`OutputConfig::decode`] can send
+//!   any H.264 through ffmpeg instead, on threads or a hardware decoder;
+//!   `Auto` does so above 1080p30 ([`VideoDecode`]). The I420 picture is VMX-encoded by
 //!   [`Sender::send_video`]. Other codecs, or H.264 neither path can
 //!   decode, are logged once and the output carries audio only.
 //! - **Receivers:** nothing is decoded or encoded while no receiver is
@@ -95,7 +97,35 @@ pub struct OutputConfig {
     /// Most receiver connections at once. `None`: the OMT library's
     /// default (`SenderConfig::new`, 128).
     pub max_connections: Option<usize>,
+    /// How H.264 is decoded (`[[omt.output]] decode`).
+    pub decode: VideoDecode,
 }
+
+/// Where an output decodes H.264 before VMX-encoding it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoDecode {
+    /// `Cpu` up to [`AUTO_HW_ABOVE`] pixels per second (1080p30), `Hw`
+    /// above, where `rusty_h264` (one thread) runs out of headroom.
+    #[default]
+    Auto,
+    /// In process with `rusty_h264` (one thread, lowest latency); ffmpeg
+    /// only for the profiles it cannot decode.
+    Cpu,
+    /// ffmpeg in software, on up to [`FFMPEG_DECODE_THREADS`] threads (each
+    /// extra thread adds a frame of latency).
+    Ffmpeg,
+    /// ffmpeg with the first hardware decoder that opens (`cuda`, then
+    /// `d3d11va` on Windows; `cuda`, `vaapi` on Linux; `videotoolbox`),
+    /// `Ffmpeg` if none does.
+    Hw,
+}
+
+/// Above this many pixels per second `VideoDecode::Auto` decodes with
+/// `Hw` (1920x1080 at 30 fps; a 1080p60 picture rate takes `rusty_h264`
+/// to ~80 % of a core).
+pub const AUTO_HW_ABOVE: u64 = 1920 * 1080 * 30;
+/// Threads of a software ffmpeg decode.
+pub const FFMPEG_DECODE_THREADS: usize = 4;
 
 impl OutputConfig {
     /// The quality the sender is configured with: `quality`, capped by
@@ -122,6 +152,7 @@ impl OutputConfig {
             discovery: None,
             bind: None,
             max_connections: None,
+            decode: VideoDecode::Auto,
         }
     }
 }
@@ -136,6 +167,7 @@ impl PartialEq for OutputConfig {
             && self.announce == other.announce
             && self.bind == other.bind
             && self.max_connections == other.max_connections
+            && self.decode == other.decode
             && match (&self.discovery, &other.discovery) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -155,6 +187,7 @@ impl fmt::Debug for OutputConfig {
             .field("announce", &self.announce)
             .field("bind", &self.bind)
             .field("max_connections", &self.max_connections)
+            .field("decode", &self.decode)
             .field("shared_discovery", &self.discovery.is_some())
             .finish()
     }
@@ -572,6 +605,7 @@ pub(crate) struct Ctx {
     pub rt: tokio::runtime::Handle,
     /// The output's name, for logs.
     pub name: String,
+    pub decode: VideoDecode,
 }
 
 impl Ctx {
@@ -658,6 +692,15 @@ impl Worker {
     }
 
     fn run(self, rx: mpsc::Receiver<Item>) {
+        // Probe the hardware decoder now (once per ffmpeg, cached), not on
+        // this thread when the first receiver arrives: the ~1 s probe would
+        // stall the output and drop frames then.
+        if let (Some(ff), VideoDecode::Auto | VideoDecode::Hw) = (&self.options.ffmpeg, self.config.decode) {
+            let ff = ff.clone();
+            let _ = std::thread::Builder::new().name("omt-hw-probe".into()).spawn(move || {
+                caudal_transcode::hw::hwaccel(&ff);
+            });
+        }
         let mut pending = Vec::new();
         let Some(sender) = self.open_sender(&rx, &mut pending) else { return };
         let mut pending = pending.into_iter();
@@ -672,6 +715,7 @@ impl Worker {
             options: self.options.clone(),
             rt: self.rt.clone(),
             name: self.config.name.clone(),
+            decode: self.config.decode,
         };
         let mut stream: Option<Arc<Stream>> = None;
         let mut video: Option<VideoOut> = None;

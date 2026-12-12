@@ -17,6 +17,7 @@ use caudal_ts::mux::TsMux;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
+use crate::hw::Hw;
 use crate::mkv::MkvWriter;
 use crate::out::{Clock, RenditionOut};
 use crate::pipe::{FfmpegProcess, START_PID, read_ts_outputs};
@@ -52,9 +53,19 @@ pub(crate) async fn run(registry: &Arc<Registry>, mut sub: Subscriber, mut src: 
     let mut clock = Clock::default();
     let mut fps = src.video.video.and_then(|v| v.fps).filter(|f| f.is_finite() && *f > 0.0);
     let mut backoff = MIN_BACKOFF;
+    // The encoder backend, tested once per ffmpeg (cached; blocking).
+    let mut hw = match cfg.hw {
+        Hw::None => Hw::None,
+        want => {
+            let ffmpeg = cfg.ffmpeg.clone();
+            tokio::task::spawn_blocking(move || crate::hw::resolve(&ffmpeg, want)).await.unwrap_or(Hw::None)
+        }
+    };
+    let mut gpu = hw.gpu_pipeline();
     loop {
         let started = Instant::now();
-        match session(&mut sub, &mut src, &mut clock, &mut fps, &outs, cfg).await {
+        let enc = (hw, gpu);
+        match session(&mut sub, &mut src, &mut clock, &mut fps, &outs, cfg, enc).await {
             SessionEnd::Source => return,
             SessionEnd::Restart => {
                 backoff = MIN_BACKOFF;
@@ -64,6 +75,16 @@ pub(crate) async fn run(registry: &Arc<Registry>, mut sub: Subscriber, mut src: 
         }
         if started.elapsed() >= HEALTHY_RUN {
             backoff = MIN_BACKOFF;
+        } else if gpu {
+            // E.g. a filter the GPU lacks: decode and scale on the CPU.
+            tracing::warn!(stream = %src.name, hw = hw.as_str(),
+                "ffmpeg failed with GPU decoding and scaling; retrying with them on the CPU");
+            gpu = false;
+        } else if hw != Hw::None {
+            // E.g. out of encoder sessions (consumer NVIDIA cards allow a few).
+            tracing::warn!(stream = %src.name, hw = hw.as_str(),
+                "ffmpeg failed with the hardware encoder; retrying with libx264 (software)");
+            hw = Hw::None;
         }
         tracing::warn!(stream = %src.name, retry_in = ?backoff, "ffmpeg exited; restarting");
         let sleep = tokio::time::sleep(backoff);
@@ -131,10 +152,13 @@ impl Feeder {
     }
 }
 
-fn args(src: &Source, fps: f64, mkv: bool) -> Vec<String> {
+/// ffmpeg's arguments. `hw` is a resolved backend (not `Auto`); `gpu`
+/// keeps decoding and scaling on the GPU where `hw` can.
+fn args(src: &Source, fps: f64, mkv: bool, hw: Hw, gpu: bool) -> Vec<String> {
     let n = src.renditions.len();
     let gop = (fps * 2.0).round().max(1.0) as u32;
     let audio = audio_input(src).is_some();
+    let gpu = gpu && hw.gpu_pipeline();
     let mut a: Vec<String> = [
         "-hide_banner",
         "-nostdin",
@@ -148,32 +172,35 @@ fn args(src: &Source, fps: f64, mkv: bool) -> Vec<String> {
         "500000",
         "-analyzeduration",
         "1000000",
-        "-f",
-        if mkv { "matroska" } else { "mpegts" },
-        "-i",
-        "pipe:0",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let mut filter = if n == 1 { "[0:v:0]".to_owned() } else { format!("[0:v:0]split={n}") };
+    a.extend(hw.input_args(gpu));
+    a.extend(["-f", if mkv { "matroska" } else { "mpegts" }, "-i", "pipe:0"].map(String::from));
+    // Before the split, once: the upload of software-decoded frames on a
+    // GPU pipeline, and, as broadcast MPEG-2 is often interlaced (1080i),
+    // a deinterlacer for the frames flagged as such (progressive pass).
+    let mut head: Vec<&str> = hw.upload_filter(gpu).into_iter().collect();
+    if src.video.codec == Codec::Mpeg2Video {
+        head.push(hw.deinterlace_filter(gpu));
+    }
+    let mut filter = format!("[0:v:0]{}", head.join(","));
+    if !head.is_empty() {
+        filter.push(',');
+    }
     if n > 1 {
+        filter.push_str(&format!("split={n}"));
         for i in 0..n {
             filter.push_str(&format!("[s{i}]"));
         }
         filter.push(';');
     }
-    // Broadcast MPEG-2 is often interlaced (1080i): deinterlace the frames
-    // flagged as such, once, before the split; progressive frames pass.
-    if src.video.codec == Codec::Mpeg2Video {
-        // "[0:v:0]" + "scale..." or "[0:v:0]split=..": the comma chains it.
-        filter = filter.replacen("[0:v:0]", "[0:v:0]bwdif=mode=send_frame:deint=interlaced,", 1);
-    }
     for (i, r) in src.renditions.iter().enumerate() {
         if n > 1 {
             filter.push_str(&format!("[s{i}]"));
         }
-        filter.push_str(&format!("scale=-2:{},format=yuv420p[v{i}]", r.height & !1));
+        filter.push_str(&format!("{}[v{i}]", hw.scale_filter(r.height & !1, gpu)));
         if i + 1 < n {
             filter.push(';');
         }
@@ -185,24 +212,10 @@ fn args(src: &Source, fps: f64, mkv: bool) -> Vec<String> {
             a.extend(["-map".into(), "0:a:0".into()]);
         }
     }
-    for s in [
-        "-fps_mode",
-        "passthrough",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-tune",
-        "zerolatency",
-        "-bf",
-        "0",
-        "-sc_threshold",
-        "0",
-        "-force_key_frames",
-        "expr:if(isnan(prev_forced_t),1,gte(t-prev_forced_t,2))",
-    ] {
-        a.push(s.into());
-    }
+    a.extend(["-fps_mode".into(), "passthrough".into()]);
+    a.extend(hw.encoder_args());
+    // Every rung keyframes (IDR) on the same frames, every 2 s of media time.
+    a.extend(["-force_key_frames".into(), "expr:if(isnan(prev_forced_t),1,gte(t-prev_forced_t,2))".into()]);
     a.extend(["-g".into(), gop.to_string(), "-keyint_min".into(), gop.to_string()]);
     for (i, r) in src.renditions.iter().enumerate() {
         let k = r.video_kbps.max(1);
@@ -233,6 +246,7 @@ async fn session(
     fps: &mut Option<f64>,
     outs: &Arc<Mutex<Vec<RenditionOut>>>,
     cfg: &TranscodeConfig,
+    (hw, gpu): (Hw, bool),
 ) -> SessionEnd {
     refresh_tracks(src, &sub.tracks());
     // Start on a video keyframe; measure the frame rate from the first two
@@ -283,7 +297,8 @@ async fn session(
         }
     }
     let mkv = matches!(feeder, Feeder::Mkv(_));
-    let (proc, mut stdin, stdout) = match FfmpegProcess::spawn(&cfg.ffmpeg, &args(src, fps_v, mkv), &src.name) {
+    let (proc, mut stdin, stdout) = match FfmpegProcess::spawn(&cfg.ffmpeg, &args(src, fps_v, mkv, hw, gpu), &src.name)
+    {
         Ok(p) => p,
         Err(e) => {
             tracing::error!(stream = %src.name, ffmpeg = %cfg.ffmpeg.display(), error = %e, "cannot start ffmpeg");
@@ -393,9 +408,75 @@ mod tests {
     }
 
     fn filter(src: &Source) -> String {
-        let a = args(src, 59.94, false);
+        filter_with(src, Hw::None, false)
+    }
+
+    fn filter_with(src: &Source, hw: Hw, gpu: bool) -> String {
+        let a = args(src, 59.94, false, hw, gpu);
         let i = a.iter().position(|s| s == "-filter_complex").unwrap();
         a[i + 1].clone()
+    }
+
+    /// The value after `key`, the first time it appears.
+    fn value<'a>(a: &'a [String], key: &str) -> Option<&'a str> {
+        a.iter().position(|s| s == key).map(|i| a[i + 1].as_str())
+    }
+
+    #[test]
+    fn every_backend_keeps_the_rungs_keyframe_aligned() {
+        let src = source(Codec::H264, 2);
+        for hw in [Hw::None, Hw::Nvenc, Hw::Qsv, Hw::Amf, Hw::Vaapi, Hw::VideoToolbox] {
+            for gpu in [false, true] {
+                let a = args(&src, 59.94, false, hw, gpu);
+                assert_eq!(value(&a, "-c:v"), Some(hw.encoder()), "{hw:?}");
+                assert_eq!(
+                    value(&a, "-force_key_frames"),
+                    Some("expr:if(isnan(prev_forced_t),1,gte(t-prev_forced_t,2))"),
+                    "{hw:?}"
+                );
+                assert_eq!((value(&a, "-g"), value(&a, "-keyint_min")), (Some("120"), Some("120")), "{hw:?}");
+                assert_eq!(value(&a, "-bf"), Some("0"), "{hw:?}");
+                assert_eq!(value(&a, "-fps_mode"), Some("passthrough"), "{hw:?}");
+                assert_eq!(value(&a, "-maxrate:v:1"), Some("3000k"), "{hw:?}");
+                // Input options come before the input.
+                let input = a.iter().position(|s| s == "pipe:0").unwrap();
+                for (i, s) in a.iter().enumerate() {
+                    if s == "-hwaccel" || s == "-init_hw_device" {
+                        assert!(i < input, "{hw:?}: {s} after -i");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nvenc_keeps_frames_on_the_gpu() {
+        let src = source(Codec::H264, 2);
+        let a = args(&src, 59.94, false, Hw::Nvenc, true);
+        assert_eq!(value(&a, "-hwaccel"), Some("cuda"));
+        assert_eq!(value(&a, "-hwaccel_output_format"), Some("cuda"));
+        assert_eq!(
+            filter_with(&src, Hw::Nvenc, true),
+            "[0:v:0]hwupload,split=2[s0][s1];\
+             [s0]scale_cuda=-2:720:format=nv12[v0];[s1]scale_cuda=-2:480:format=nv12[v1]"
+        );
+        assert_eq!(
+            filter_with(&source(Codec::Mpeg2Video, 1), Hw::Nvenc, true),
+            "[0:v:0]hwupload,bwdif_cuda=mode=send_frame:deint=interlaced,scale_cuda=-2:720:format=nv12[v0]"
+        );
+        // After a GPU failure: CPU decode and scaling, NVENC encode.
+        let cpu = args(&src, 59.94, false, Hw::Nvenc, false);
+        assert_eq!(value(&cpu, "-hwaccel"), None);
+        assert_eq!(
+            filter_with(&src, Hw::Nvenc, false),
+            "[0:v:0]split=2[s0][s1];[s0]scale=-2:720,format=nv12[v0];[s1]scale=-2:480,format=nv12[v1]"
+        );
+        // Other backends never take the GPU pipeline.
+        assert_eq!(value(&args(&src, 59.94, false, Hw::Qsv, true), "-hwaccel"), None);
+        assert_eq!(
+            filter_with(&source(Codec::H264, 1), Hw::Vaapi, true),
+            "[0:v:0]scale=-2:720,format=nv12,hwupload[v0]"
+        );
     }
 
     #[test]

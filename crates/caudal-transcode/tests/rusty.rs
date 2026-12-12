@@ -29,6 +29,7 @@ async fn rusty_h264_rendition() {
         }],
         engine: Engine::RustyH264,
         ffmpeg: "ffmpeg".into(),
+        hw: caudal_transcode::Hw::None,
         buffer: BufferConfig::default(),
     };
     caudal_transcode::start(registry.clone(), cfg).unwrap();

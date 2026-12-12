@@ -389,6 +389,10 @@ max_mb = 256  # Maximum buffer size in megabytes, whatever the window says
 # [transcode]
 # engine = "ffmpeg"
 # ffmpeg = "ffmpeg"          # path or a name on PATH
+# hw = "none"               # video encoder: none (libx264), auto, nvenc, qsv, amf, vaapi,
+#                            # videotoolbox. Tested with a short encode when a source starts
+#                            # (and by `caudal doctor`); libx264 if it fails. nvenc also
+#                            # decodes and scales on the GPU.
 # [[transcode.ladder]]
 # streams = ["main", "cam*"]
 # [[transcode.ladder.rendition]]
@@ -533,3 +537,5 @@ max_mb = 256  # Maximum buffer size in megabytes, whatever the window says
 # bind = "10.10.0.5"                 # (*) listen on this address only; absent = all
 # allow = ["10.10.0.0/24"]           # (*) receivers only from these CIDRs; empty = any
 # max_connections = 8                # (*) receiver connections at once; absent = no cap
+# decode = "auto"                   # H.264 decode: auto (in process up to 1080p30, hw above),
+#                                    # cpu (in process, 1 thread), ffmpeg (4 threads), hw (GPU)

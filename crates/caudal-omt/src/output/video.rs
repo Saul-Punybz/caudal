@@ -10,6 +10,11 @@
 //! track's size on stdout, read by a thread of its own. ffmpeg emits
 //! pictures in display order, so each one takes the smallest pts not yet
 //! emitted.
+//!
+//! `rusty_h264` decodes on one thread (~80 % of a core at 1080p60), so
+//! [`VideoDecode`] can send any H.264 through ffmpeg instead: in software
+//! on several threads, or on a hardware decoder (`-hwaccel cuda`, ...).
+//! `Auto` (the default) does that above 1080p30.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -27,7 +32,7 @@ use open_media_transport::sender::{Sender, VideoParams};
 use rusty_h264::{Decoder, YuvFrame};
 use vmx_codec::{PixelFormat, Plane};
 
-use super::{Ctx, OutputStats, frame_rate};
+use super::{AUTO_HW_ABOVE, Ctx, FFMPEG_DECODE_THREADS, OutputStats, VideoDecode, frame_rate};
 use crate::time::micros_to_omt;
 
 /// `profile_idc`s `rusty_h264` decodes (8-bit 4:2:0): Baseline, Main,
@@ -226,6 +231,66 @@ fn to_annexb(cfg: &AvcConfig, f: &Frame, out: &mut Vec<u8>) {
     }
 }
 
+/// How ffmpeg decodes: with a hardware decoder (`-hwaccel`, the picture
+/// downloaded and converted to I420 by ffmpeg) or in software on `threads`
+/// (frame threads: each one past the first adds a frame of latency).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FfmpegMode {
+    hwaccel: Option<&'static str>,
+    threads: usize,
+}
+
+/// ffmpeg's arguments: Annex B H.264 on stdin, raw I420 at `w`x`h` out.
+fn decode_args(mode: FfmpegMode, (w, h): (usize, usize)) -> Vec<String> {
+    let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-probesize", "32", "-analyzeduration", "0"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    // Not `-fflags nobuffer`: with it ffmpeg held ~64 pictures (2 s) of a
+    // piped H.264 stream; without, 4 (the B-frame reorder).
+    if let Some(h) = mode.hwaccel {
+        a.extend(["-hwaccel".into(), h.to_string()]);
+    }
+    a.extend(["-threads".into(), mode.threads.max(1).to_string()]);
+    for s in ["-f", "h264", "-i", "pipe:0", "-map", "0:v:0", "-fps_mode", "passthrough", "-s"] {
+        a.push(s.into());
+    }
+    a.push(format!("{w}x{h}"));
+    for s in ["-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1"] {
+        a.push(s.into());
+    }
+    a
+}
+
+/// The decoder for `want` (`Auto` already resolved): `None` for
+/// `rusty_h264`, else how ffmpeg decodes.
+fn ffmpeg_mode(want: VideoDecode, rusty_ok: bool, ffmpeg: Option<&std::path::Path>) -> Option<FfmpegMode> {
+    let software = FfmpegMode { hwaccel: None, threads: FFMPEG_DECODE_THREADS };
+    match (want, ffmpeg) {
+        (VideoDecode::Cpu | VideoDecode::Auto, _) if rusty_ok => None,
+        // No ffmpeg: `rusty_h264` if it can, else nothing decodes.
+        (_, None) => None,
+        // A profile `rusty_h264` lacks, asked for on the CPU: as before.
+        (VideoDecode::Cpu | VideoDecode::Auto, _) => Some(FfmpegMode { hwaccel: None, threads: 1 }),
+        (VideoDecode::Ffmpeg, _) => Some(software),
+        (VideoDecode::Hw, Some(ff)) => {
+            Some(caudal_transcode::hw::hwaccel(ff).map_or(software, |h| FfmpegMode { hwaccel: Some(h), threads: 1 }))
+        }
+    }
+}
+
+/// Resolves `Auto` from the track's pixel rate (unknown frame rate: 30).
+fn resolve_decode(decode: VideoDecode, track: &TrackInfo) -> VideoDecode {
+    if decode != VideoDecode::Auto {
+        return decode;
+    }
+    let Some(v) = track.video else { return VideoDecode::Cpu };
+    let fps = v.fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(30.0);
+    let rate = (f64::from(v.width) * f64::from(v.height) * fps) as u64;
+    // 1% slack: 1080p at 30000/1001 or 30.0 stays on the CPU.
+    if rate > AUTO_HW_ABOVE + AUTO_HW_ABOVE / 100 { VideoDecode::Hw } else { VideoDecode::Cpu }
+}
+
 /// ffmpeg decoding one run of the stream (started at a keyframe).
 struct FfmpegDecoder {
     stdin: Option<File>,
@@ -235,46 +300,27 @@ struct FfmpegDecoder {
 }
 
 impl FfmpegDecoder {
-    fn start(ctx: &Ctx, track: &TrackInfo, (w, h): (usize, usize), shape: &Arc<Mutex<Shape>>) -> std::io::Result<Self> {
-        let args: Vec<String> = [
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "0",
-            // Not `-fflags nobuffer`: with it ffmpeg held ~64 pictures (2 s)
-            // of a piped H.264 stream; without, 4 (the B-frame reorder).
-            "-threads",
-            "1",
-            "-f",
-            "h264",
-            "-i",
-            "pipe:0",
-            "-map",
-            "0:v:0",
-            "-fps_mode",
-            "passthrough",
-            "-s",
-            &format!("{w}x{h}"),
-            "-pix_fmt",
-            "yuv420p",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    fn start(
+        ctx: &Ctx,
+        track: &TrackInfo,
+        (w, h): (usize, usize),
+        shape: &Arc<Mutex<Shape>>,
+        mode: FfmpegMode,
+    ) -> std::io::Result<Self> {
+        let args = decode_args(mode, (w, h));
         let (proc, stdin, stdout) = ctx.spawn_ffmpeg(&args)?;
         let pending: Arc<Mutex<BinaryHeap<Reverse<i64>>>> = Arc::default();
+        // Reading a picture off the pipe and VMX-encoding the previous one
+        // overlap (at 2160p60 the two did not fit one thread).
+        let encoder = EncodeThread::start(ctx)
+            .inspect_err(|e| tracing::warn!(output = %ctx.name, error = %e, "cannot start the VMX encoder thread"))
+            .ok();
         let reader = {
             let (sender, stats, name) = (ctx.sender.clone(), ctx.stats.clone(), ctx.name.clone());
             let (pending, shape, track) = (pending.clone(), shape.clone(), track.clone());
-            std::thread::Builder::new()
-                .name(format!("omt-out-ff:{}", ctx.name))
-                .spawn(move || read_pictures(stdout, (w, h), &track, &pending, &shape, &sender, &stats, &name))?
+            std::thread::Builder::new().name(format!("omt-out-ff:{}", ctx.name)).spawn(move || {
+                read_pictures(stdout, (w, h), &track, &pending, &shape, encoder, &sender, &stats, &name)
+            })?
         };
         Ok(FfmpegDecoder { stdin: Some(stdin), proc: Some(proc), reader: Some(reader), pending })
     }
@@ -312,6 +358,7 @@ fn read_pictures(
     track: &TrackInfo,
     pending: &Mutex<BinaryHeap<Reverse<i64>>>,
     shape: &Mutex<Shape>,
+    encoder: Option<EncodeThread>,
     sender: &Sender,
     stats: &OutputStats,
     name: &str,
@@ -325,7 +372,6 @@ fn read_pictures(
                 return;
             }
         }
-        let t0 = Instant::now();
         let pts = match pending.lock().expect("poisoned").pop() {
             Some(Reverse(p)) => p,
             // More pictures than access units: carry on one frame later.
@@ -336,9 +382,14 @@ fn read_pictures(
             }
         };
         last_pts = Some(pts);
-        let s = *shape.lock().expect("poisoned");
-        send_i420(sender, stats, name, (w, h), planes, track.to_micros(pts), s);
-        OutputStats::add(&stats.encode_nanos, t0.elapsed().as_nanos() as u64);
+        let pic = (((w, h), planes), track.to_micros(pts), *shape.lock().expect("poisoned"));
+        let queued = match &encoder {
+            Some(e) => e.send(pic),
+            None => Err(pic),
+        };
+        if let Err(pic) = queued {
+            send_picture(sender, stats, name, pic);
+        }
     }
 }
 
@@ -357,9 +408,23 @@ enum Engine {
         encoder: Option<EncodeThread>,
     },
     /// Started at the first keyframe with receivers; `None` while idle.
-    Ffmpeg(Option<FfmpegDecoder>),
+    /// The flag: `rusty_h264` can take over if ffmpeg cannot start.
+    Ffmpeg(Option<FfmpegDecoder>, FfmpegMode, bool),
     /// Logged when chosen; frames are ignored.
     Unsupported,
+}
+
+impl Engine {
+    /// `rusty_h264` with its VMX encoder thread.
+    fn rusty(ctx: &Ctx) -> Self {
+        let encoder = EncodeThread::start(ctx)
+            .inspect_err(|e| {
+                tracing::warn!(output = %ctx.name, error = %e,
+                    "cannot start the VMX encoder thread; encoding on the output's thread");
+            })
+            .ok();
+        Engine::Rusty { dec: Box::new(Decoder::new()), reorder: BTreeMap::new(), bframes: false, encoder }
+    }
 }
 
 /// The video half of one output.
@@ -388,23 +453,28 @@ impl VideoOut {
                 tracing::warn!(output = %ctx.name, "H.264 track without a usable avcC; this output carries audio only");
                 Engine::Unsupported
             }
-            (Some(c), _) if RUSTY_PROFILES.contains(&c.profile) && c.yuv420_8bit && !ctx.options.decode_with_ffmpeg => {
-                let encoder = EncodeThread::start(ctx)
-                    .inspect_err(|e| {
-                        tracing::warn!(output = %ctx.name, error = %e,
-                            "cannot start the VMX encoder thread; encoding on the output's thread");
-                    })
-                    .ok();
-                Engine::Rusty { dec: Box::new(Decoder::new()), reorder: BTreeMap::new(), bframes: false, encoder }
-            }
-            (Some(c), _) if ctx.options.ffmpeg.is_some() => {
-                tracing::info!(output = %ctx.name, profile = c.profile, "decoding H.264 with ffmpeg");
-                Engine::Ffmpeg(None)
-            }
             (Some(c), _) => {
-                tracing::warn!(output = %ctx.name, profile = c.profile,
-                    "this H.264 profile needs ffmpeg ([omt] ffmpeg); this output carries audio only");
-                Engine::Unsupported
+                let rusty_ok = RUSTY_PROFILES.contains(&c.profile) && c.yuv420_8bit && !ctx.options.decode_with_ffmpeg;
+                let want = resolve_decode(ctx.decode, &track);
+                match ffmpeg_mode(want, rusty_ok, ctx.options.ffmpeg.as_deref()) {
+                    Some(mode) => {
+                        tracing::info!(output = %ctx.name, profile = c.profile, decode = ?ctx.decode,
+                            hwaccel = ?mode.hwaccel, threads = mode.threads, "decoding H.264 with ffmpeg");
+                        Engine::Ffmpeg(None, mode, rusty_ok)
+                    }
+                    None if rusty_ok => {
+                        if want != VideoDecode::Cpu {
+                            tracing::warn!(output = %ctx.name, decode = ?want,
+                                "no ffmpeg configured; decoding H.264 in process (one thread)");
+                        }
+                        Engine::rusty(ctx)
+                    }
+                    None => {
+                        tracing::warn!(output = %ctx.name, profile = c.profile,
+                            "this H.264 profile needs ffmpeg ([omt] ffmpeg); this output carries audio only");
+                        Engine::Unsupported
+                    }
+                }
             }
         };
         let fps = track.video.and_then(|v| v.fps).filter(|f| f.is_finite() && *f > 0.0);
@@ -432,7 +502,7 @@ impl VideoOut {
                 **dec = Decoder::new();
                 reorder.clear();
             }
-            Engine::Ffmpeg(f) => *f = None,
+            Engine::Ffmpeg(f, ..) => *f = None,
             Engine::Unsupported => {}
         }
     }
@@ -491,7 +561,7 @@ impl VideoOut {
                     }
                 }
             }
-            Engine::Ffmpeg(slot) => {
+            Engine::Ffmpeg(slot, mode, rusty_ok) => {
                 if slot.is_none() {
                     let size = self.track.video.map(|v| (v.width as usize & !1, v.height as usize & !1));
                     let Some(size) = size.filter(|&(w, h)| w > 0 && h > 0) else {
@@ -499,8 +569,16 @@ impl VideoOut {
                         self.engine = Engine::Unsupported;
                         return;
                     };
-                    match FfmpegDecoder::start(ctx, &self.track, size, &self.shape) {
+                    match FfmpegDecoder::start(ctx, &self.track, size, &self.shape, *mode) {
                         Ok(d) => *slot = Some(d),
+                        Err(e) if *rusty_ok => {
+                            tracing::warn!(output = %ctx.name, error = %e,
+                                "cannot start ffmpeg; decoding in process from the next keyframe");
+                            OutputStats::add(&stats.errors, 1);
+                            self.engine = Engine::rusty(ctx);
+                            self.need_key = true;
+                            return;
+                        }
                         Err(e) => {
                             tracing::warn!(output = %ctx.name, error = %e, "cannot start ffmpeg; retrying at the next keyframe");
                             OutputStats::add(&stats.errors, 1);
@@ -556,6 +634,64 @@ mod tests {
         assert_eq!((w, h), (4, 2));
         assert_eq!(y, [0, 1, 2, 3, 5, 6, 7, 8]);
         assert_eq!((u, v), (vec![100, 101], vec![200, 201]));
+    }
+
+    fn track(width: u32, height: u32, fps: Option<f64>) -> TrackInfo {
+        TrackInfo {
+            id: caudal_core::TrackId(0),
+            codec: Codec::H264,
+            timescale: 90_000,
+            init: bytes::Bytes::new(),
+            lang: None,
+            video: Some(caudal_core::VideoParams { width, height, fps }),
+            audio: None,
+        }
+    }
+
+    #[test]
+    fn auto_decodes_on_the_cpu_up_to_1080p30() {
+        let auto = |w, h, fps| resolve_decode(VideoDecode::Auto, &track(w, h, fps));
+        assert_eq!(auto(1280, 720, Some(60.0)), VideoDecode::Cpu);
+        assert_eq!(auto(1920, 1080, Some(30.0)), VideoDecode::Cpu);
+        assert_eq!(auto(1920, 1080, Some(29.97)), VideoDecode::Cpu);
+        assert_eq!(auto(1920, 1080, None), VideoDecode::Cpu, "unknown rate counts as 30");
+        assert_eq!(auto(1920, 1080, Some(50.0)), VideoDecode::Hw);
+        assert_eq!(auto(1920, 1080, Some(59.94)), VideoDecode::Hw);
+        assert_eq!(auto(3840, 2160, Some(30.0)), VideoDecode::Hw);
+        assert_eq!(auto(3840, 2160, None), VideoDecode::Hw);
+        for d in [VideoDecode::Cpu, VideoDecode::Ffmpeg, VideoDecode::Hw] {
+            assert_eq!(resolve_decode(d, &track(3840, 2160, Some(60.0))), d, "explicit choices stand");
+        }
+    }
+
+    #[test]
+    fn decoder_per_choice() {
+        let ff = Some(std::path::Path::new("/nonexistent/caudal-test-ffmpeg"));
+        let sw = Some(FfmpegMode { hwaccel: None, threads: FFMPEG_DECODE_THREADS });
+        assert_eq!(ffmpeg_mode(VideoDecode::Cpu, true, ff), None, "rusty_h264");
+        assert_eq!(ffmpeg_mode(VideoDecode::Cpu, false, ff), Some(FfmpegMode { hwaccel: None, threads: 1 }));
+        assert_eq!(ffmpeg_mode(VideoDecode::Ffmpeg, true, ff), sw);
+        // No hardware decoder opens with this ffmpeg: threaded software.
+        assert_eq!(ffmpeg_mode(VideoDecode::Hw, true, ff), sw);
+        // Without ffmpeg only rusty_h264 is left.
+        assert_eq!(ffmpeg_mode(VideoDecode::Hw, true, None), None);
+        assert_eq!(ffmpeg_mode(VideoDecode::Ffmpeg, false, None), None);
+    }
+
+    #[test]
+    fn ffmpeg_decode_arguments() {
+        let hw = decode_args(FfmpegMode { hwaccel: Some("cuda"), threads: 1 }, (3840, 2160));
+        let at = |a: &[String], k: &str| a.iter().position(|s| s == k).map(|i| a[i + 1].clone());
+        let input = hw.iter().position(|s| s == "-i").unwrap();
+        assert_eq!(at(&hw, "-hwaccel").as_deref(), Some("cuda"));
+        assert!(hw.iter().position(|s| s == "-hwaccel").unwrap() < input, "-hwaccel is an input option");
+        assert_eq!(at(&hw, "-s").as_deref(), Some("3840x2160"));
+        assert_eq!(at(&hw, "-pix_fmt").as_deref(), Some("yuv420p"));
+        assert_eq!(hw.last().map(String::as_str), Some("pipe:1"));
+        let sw = decode_args(FfmpegMode { hwaccel: None, threads: 4 }, (1920, 1080));
+        assert_eq!(at(&sw, "-hwaccel"), None);
+        assert_eq!(at(&sw, "-threads").as_deref(), Some("4"));
+        assert!(!sw.contains(&"nobuffer".to_string()) && !sw.contains(&"+nobuffer".to_string()));
     }
 
     #[test]
